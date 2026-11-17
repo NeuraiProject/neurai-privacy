@@ -7,6 +7,7 @@ import {
   ahash,
   anumber,
   aoutput,
+  assertPoolFee,
   asyncLoop,
   bytesToHex,
   c7Intent,
@@ -39,7 +40,7 @@ import {
   u32,
   u8,
   validateC7Deployment
-} from "./chunk-WIDDQ5UR.js";
+} from "./chunk-CDKZ2CUX.js";
 
 // node_modules/@noble/curves/utils.js
 var abytes2 = (value, length, title) => abytes(value, length, title);
@@ -9203,6 +9204,8 @@ function startC7PoolWorker({
     }
     live(token);
     if (!artifacts.forms[plan.operation]) throw Error("C7 missing operation parameters");
+    const txForm = plan.operation === "W" ? plan.created?.length ? "W_partial_change" : "W_partial_no_change" : void 0;
+    assertPoolFee(plan.operation, data.fee, { form: txForm, ...data.feeRatePerKvB === void 0 ? {} : { feeRatePerKvB: data.feeRatePerKvB } });
     let operationId;
     if (durableJournal) operationId = await journal.reserve({ action: data.action, resources: plan.resources, funding: data.action === "deposit" ? data.fundingPoint : void 0 });
     live(token);
@@ -9443,4 +9446,4 @@ export {
 @scure/bip39/index.js:
   (*! scure-bip39 - MIT License (c) 2022 Patricio Palladino, Paul Miller (paulmillr.com) *)
 */
-//# sourceMappingURL=chunk-TGJJTLQZ.js.map
+//# sourceMappingURL=chunk-7VAKYY23.js.map

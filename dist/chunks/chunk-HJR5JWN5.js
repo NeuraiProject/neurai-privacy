@@ -1,6 +1,6 @@
 import {
   rpcAmountToSatoshis
-} from "./chunk-WIDDQ5UR.js";
+} from "./chunk-CDKZ2CUX.js";
 
 // src/wallet-service-rpc.js
 var HASH = /^[0-9a-f]{64}$/;
@@ -157,9 +157,15 @@ async function recheckInputs(rpc, manifest, points) {
     if (!await rpc("gettxout", [p.txid, p.vout, true])) throw new Error("An input was spent while preparing. Refresh and rebuild the transaction.");
   }
 }
+function rejection(result, fallback) {
+  const reason = result?.["reject-reason"] ?? fallback;
+  if (/fee not met/.test(reason) && Number.isSafeInteger(result?.vsize))
+    return `${reason} (${result.vsize} vbytes with the script work; choose a higher fee)`;
+  return reason;
+}
 async function admitTransaction(rpc, raw) {
   const check = await rpc("testmempoolaccept", [[raw]]);
-  if (!check?.[0]?.allowed) throw new Error(check?.[0]?.["reject-reason"] ?? "Node did not accept the prepared transaction");
+  if (!check?.[0]?.allowed) throw new Error(rejection(check?.[0], "Node did not accept the prepared transaction"));
   const decoded = await rpc("decoderawtransaction", [raw]);
   return { txid: decoded.txid, decoded };
 }
@@ -179,7 +185,7 @@ async function inspectFundingTransaction(rpc, raw) {
 async function publishTransaction(rpc, manifest, { raw, txid, points }, { onBroadcast } = {}) {
   await recheckInputs(rpc, manifest, points);
   const check = await rpc("testmempoolaccept", [[raw]]);
-  if (!check?.[0]?.allowed) throw new Error(check?.[0]?.["reject-reason"] ?? "Transaction is no longer admissible");
+  if (!check?.[0]?.allowed) throw new Error(rejection(check?.[0], "Transaction is no longer admissible"));
   const decoded = await rpc("decoderawtransaction", [raw]);
   if (decoded?.txid !== txid) throw new Error("Prepared transaction ID does not match its bytes");
   onBroadcast?.(txid);
@@ -400,4 +406,4 @@ export {
   IndexedDbJournalStore,
   C7WorkerClient
 };
-//# sourceMappingURL=chunk-Y3V4NVG2.js.map
+//# sourceMappingURL=chunk-HJR5JWN5.js.map

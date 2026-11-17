@@ -68,6 +68,27 @@ export interface C7Deployment {
 /** Public intent of a pool transaction; journals key their operations by operationId. */
 export interface C7Intent { operationId: string; pool: string; nullifiers: string[] }
 export declare function validateC7Deployment(deployment: C7Deployment): C7Deployment;
+export type PoolForm = 'D0' | 'D1' | 'T1' | 'T2' | 'T3' | 'W_partial_no_change' | 'W_partial_change' | 'W_full_no_change' | 'J2';
+export type PoolOperation = 'D' | 'W' | 'T1' | 'T2' | 'T3' | 'J2';
+export interface PoolFeeOptions {
+  /** Satoshis per 1,000 vbytes; the node's minimum relay fee by default. */
+  feeRatePerKvB?: bigint | number | string;
+  /** One form of the operation; otherwise its costliest form counts. */
+  form?: PoolForm;
+  /** A deposit funded from a PQ coin: about 1,000 vbytes more without the work. */
+  pqFunding?: boolean;
+}
+export declare const POOL_FORMS: readonly PoolForm[];
+export declare const WORK_WEIGHT_PER_POSEIDON_PERMUTATION: number;
+export declare const POOL_MIN_RELAY_FEE_PER_KVB: bigint;
+/** Poseidon permutations a pool transaction of the form runs (transition and leaf). */
+export declare function poolPoseidonWork(form: PoolForm): number;
+/** Virtual size of the operation's transaction with its Poseidon work (NIP-028). */
+export declare function poolVirtualSize(operation: PoolOperation, options?: Omit<PoolFeeOptions, 'feeRatePerKvB'>): number;
+/** Minimum pool fee, in satoshis, that pays the network for the operation's transaction. */
+export declare function poolRequiredFee(operation: PoolOperation, options?: PoolFeeOptions): bigint;
+/** Throws when the fee (satoshis) cannot pay the network; returns the minimum otherwise. */
+export declare function assertPoolFee(operation: PoolOperation, fee: bigint | number | string, options?: PoolFeeOptions): bigint;
 export declare function c7Intent(raw: string, deployment: C7Deployment): C7Intent;
 
 /** Durable CAS must be atomic across tabs/processes and resolve only after commit. */

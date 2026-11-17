@@ -5,6 +5,8 @@ export { LEGACY_P2PKH, POOL_READ_RPC_METHODS, isPoolReadRpc, assertPoolChain, co
   withdrawalScript, recheckInputs, admitTransaction, inspectFundingTransaction, publishTransaction,
   publicationStatus } from './pool-client.js';
 export { validateC7Deployment, c7Intent } from './c7-deployment.js';
+export { POOL_FORMS, WORK_WEIGHT_PER_POSEIDON_PERMUTATION, POOL_MIN_RELAY_FEE_PER_KVB, poolPoseidonWork, poolVirtualSize,
+  poolRequiredFee, assertPoolFee } from './pool-fee.js';
 export { IndexedDbJournalStore } from './journal-store.js';
 export { C7WorkerClient } from './c7-worker-client.js';
 

@@ -14,7 +14,7 @@ import {
   publishTransaction,
   recheckInputs,
   withdrawalScript
-} from "./chunks/chunk-Y3V4NVG2.js";
+} from "./chunks/chunk-HJR5JWN5.js";
 import {
   C7Account,
   C7Error,
@@ -57,21 +57,28 @@ import {
   sealC7Note,
   startC7PoolWorker,
   walletSeedFromMnemonic
-} from "./chunks/chunk-TGJJTLQZ.js";
+} from "./chunks/chunk-7VAKYY23.js";
 import {
   ATOMIC_PER_XNA,
   BN254_SCALAR_FIELD,
   MAX_ATOMIC,
+  POOL_FORMS,
+  POOL_MIN_RELAY_FEE_PER_KVB,
+  WORK_WEIGHT_PER_POSEIDON_PERMUTATION,
+  assertPoolFee,
   c7Intent,
   decodeField,
   encodeField,
   formatXna,
   parseXna,
+  poolPoseidonWork,
+  poolRequiredFee,
+  poolVirtualSize,
   poseidonBytes,
   poseidonPermutation,
   rpcAmountToSatoshis,
   validateC7Deployment
-} from "./chunks/chunk-WIDDQ5UR.js";
+} from "./chunks/chunk-CDKZ2CUX.js";
 
 // src/shared.js
 var RESET_TESTNET_GENESIS = "000000c710413a4265a996d30c86043aedef6a563900f1bc43fea61d5b2dc77d";
@@ -196,10 +203,14 @@ export {
   NZK_FAMILIES,
   NZK_HRP,
   NZK_MAX_GAP,
+  POOL_FORMS,
+  POOL_MIN_RELAY_FEE_PER_KVB,
   POOL_READ_RPC_METHODS,
   RESET_TESTNET_GENESIS,
+  WORK_WEIGHT_PER_POSEIDON_PERMUTATION,
   admitTransaction,
   assertPoolChain,
+  assertPoolFee,
   bech32mDecode,
   bech32mEncode,
   buildC7Transaction as buildC6Transaction,
@@ -235,6 +246,9 @@ export {
   noteNullifier,
   openVault,
   parseXna,
+  poolPoseidonWork,
+  poolRequiredFee,
+  poolVirtualSize,
   poseidonBytes,
   poseidonPermutation,
   publicationStatus,

@@ -33,23 +33,31 @@ but reports no spendable balance and cannot prepare.
 ## 1. Request the operation
 
 The fee must be one of the manifest's levels for the operation
-(`manifest.fees`). Amounts are exact atomic decimal strings.
+(`manifest.fees`) and pay the network fee of the transaction. From the
+NIP-028 height its Poseidon work counts in its virtual size, 20 vbytes per
+permutation: at the minimum relay fee a deposit needs 0.0678 XNA, a T1
+0.1006 XNA, a withdrawal with change 0.1008 XNA, a join 0.1274 XNA, a T2
+0.1402 XNA and a T3 0.1798 XNA. `prepare` checks it before reserving or proving; pass
+`feeRatePerKvB` (satoshis per 1,000 vbytes) to check against the node's
+current rate, and use `poolRequiredFee` to offer only the levels that cover
+it. Amounts are exact atomic decimal strings.
 
 ```js
 // Deposit 500 XNA. The funding coin is worth exactly the amount plus the fee.
 await pool.prepare({ action: 'deposit', amountAtomic: '50000000000', fee: '10000000',
   funding: outpointHex, fundingValue: '50010000000', fundingPoint: 'txid:vout' });
 
-// Pay one to three recipients from one note; the worker adds the change.
-await pool.prepare({ action: 'transfer', note: cm, fee: '10000000',
+// Pay one to three recipients from one note; the worker adds the change
+// (here a T2 transaction).
+await pool.prepare({ action: 'transfer', note: cm, fee: '20000000',
   recipients: [{ recipient: 'tnzk1…bob', amountAtomic: '20000000000' }] });
 
 // Withdraw to a transparent address.
 const payoutScript = await withdrawalScript(rpc, 'tXYZ…');
-await pool.prepare({ action: 'withdraw', note: cm, amountAtomic: '10000000000', fee: '10000000', payoutScript });
+await pool.prepare({ action: 'withdraw', note: cm, amountAtomic: '10000000000', fee: '20000000', payoutScript });
 
 // Join two notes into one.
-await pool.prepare({ action: 'join', notes: [cm0, cm1], fee: '10000000' });
+await pool.prepare({ action: 'join', notes: [cm0, cm1], fee: '20000000' });
 ```
 
 - `note` is the commitment of a spendable note from the last scan; `join`
@@ -217,6 +225,8 @@ words.
 | `C7 worker: insufficient selected note` | Payments plus fee exceed the note. | Choose a larger note or join two notes. |
 | `C7 worker: maximum three outputs including change` | Three recipients plus change. | Pay at most two recipients when there is change. |
 | `C7: unapproved fee` | The fee is not one of the manifest's levels. | Use a listed fee level. |
+| `The pool fee (…) does not cover the network fee of this … transaction (…)` | The level cannot pay the virtual size with the Poseidon work. | Use a higher level; `poolRequiredFee` gives the minimum. |
+| `66: min relay fee not met (… vbytes with the script work; choose a higher fee)` | The node asks for more than the level, for example with a full mempool. | Prepare again with a higher level. |
 | `C7: deposit must be a multiple of 100 XNA`, `C7: recipient amount must be a multiple of 100 XNA`, `C7: withdrawal must be a multiple of 100 XNA` | Amount outside the quantum. | Round the amount. |
 | `C7: small recovery must consume the entire note` | A withdrawal below 100 XNA that leaves change. | Withdraw the whole note. |
 | `C7: funding must equal amount plus fee` | `fundingValue` differs. | Create an exact funding coin. |

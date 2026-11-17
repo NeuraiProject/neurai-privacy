@@ -12,7 +12,7 @@ import { C7Chain, fakeProof } from './helpers/c7-chain.js';
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/c7-deployment.json', import.meta.url)));
 const nzk = JSON.parse(readFileSync(new URL('./fixtures/nzk-vectors.json', import.meta.url))).vectors[0].input;
 const { manifest, deployment } = fixture;
-const XNA = 100000000n, fee = 10000000n;
+const XNA = 100000000n, fee = 10000000n, transferFee = 20000000n;
 const hex = b => Buffer.from(b).toString('hex');
 
 // Dummy proving artifacts, pinned by size and SHA-256 like real ones.
@@ -103,13 +103,18 @@ test('C7 worker derives, keeps a durable journal, prepares, signs and reconciles
   const vectors = JSON.parse(readFileSync(new URL('./fixtures/c7-vectors.json', import.meta.url)));
   const b = vectors.accounts.find(x => x.name === 'B');
   const B = sdk.C7WalletIdentity.fromRoot({ root: Buffer.from(b.R, 'hex'), family: b.family, account: b.account, domain: fixture.domain, assetId: fixture.assetId, network: 'testnet' });
-  const sent = await client.prepare({ action: 'transfer', note: scan.notes[0].cm, fee: String(fee), recipients: [{ recipient: B.addressAt(0, 0), amountAtomic: String(200n * XNA) }] });
+  // With its Poseidon work (NIP-028) a T2 transaction needs 0.1402 XNA at the
+  // minimum relay fee: 0.1 XNA is refused before anything is reserved or proven.
+  const transfer = { action: 'transfer', note: scan.notes[0].cm, recipients: [{ recipient: B.addressAt(0, 0), amountAtomic: String(200n * XNA) }] };
+  await assert.rejects(client.prepare({ ...transfer, fee: String(fee) }), /does not cover the network fee of this T2 transaction/);
+  assert.equal((await client.scan()).journal.operations.length, 1);
+  const sent = await client.prepare({ ...transfer, fee: String(transferFee) });
   assert.equal(sent.transaction.form, 'T2'); assert.equal(sent.transaction.funding, null);
   await assert.rejects(client.recordSigned(sent.operationId, signFunding(sent.transaction.raw, 0)), /changed private intent/);
   await client.recordSigned(sent.operationId, sent.transaction.raw);
   chain.mine({ raws: [sent.transaction.raw] }); chain.mine();
   const after = await client.scan();
-  assert.equal(after.scan.result.balanceAtomic, String(300n * XNA - fee));
+  assert.equal(after.scan.result.balanceAtomic, String(300n * XNA - transferFee));
   assert.deepEqual(after.journal.operations.map(o => o.outcome), ['confirmed', 'confirmed']);
   const theirs = await sdk.scanC7Pool({ rpc: chain.rpc, deployment, identity: B, strategy: 'spent-index' });
   assert.equal(theirs.balanceAtomic, String(200n * XNA));

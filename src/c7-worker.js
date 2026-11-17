@@ -10,6 +10,7 @@ import { buildC7Transaction,c7Outpoint,readC7Packet } from './c7-transaction.js'
 import { readC7RawTransaction } from './c7-raw-transaction.js';
 import { validateC7Deployment, c7Intent } from './c7-deployment.js';
 import { rpcAmountToSatoshis } from './amounts.js';
+import { assertPoolFee } from './pool-fee.js';
 import { createC7JoinWallet } from './c7-join.js';
 import { scanC7Pool } from './c7-scan.js';
 import { createC7OperationWallet, c7ProofBytes } from './c7-operations.js';
@@ -163,6 +164,11 @@ export function startC7PoolWorker({scope=globalThis, snarkjs, manifest, deployme
       }else throw Error('C7 worker: unsupported action');
     }
     live(token);if(!artifacts.forms[plan.operation])throw Error("C7 missing operation parameters");
+    // The fee must pay the network for the transaction with its Poseidon work
+    // (NIP-028), at the node's minimum relay fee or at data.feeRatePerKvB:
+    // checked before anything is reserved or proven.
+    const txForm=plan.operation==='W'?(plan.created?.length?'W_partial_change':'W_partial_no_change'):undefined;
+    assertPoolFee(plan.operation,data.fee,{form:txForm,...(data.feeRatePerKvB===undefined?{}:{feeRatePerKvB:data.feeRatePerKvB})});
     let operationId;
     if(durableJournal)operationId=await journal.reserve({action:data.action,resources:plan.resources,funding:data.action==='deposit'?data.fundingPoint:undefined});
     live(token);const form=artifacts.forms[plan.operation];

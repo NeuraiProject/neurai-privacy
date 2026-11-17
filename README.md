@@ -12,6 +12,26 @@ only receives read-only calls until the application publishes a transaction.
 > keys come from a public setup and nothing has been independently audited.
 > Do not use them for funds of value.
 
+## 0.4.1: pool fees with the Poseidon work
+
+From the NIP-028 height (testnet from block 10) the Poseidon work of a pool
+transaction counts in its virtual size, 20 vbytes per permutation. At the
+minimum relay fee the 0.1 XNA level no longer pays the network for a T1, T2
+or T3 transfer, a J2 join or a withdrawal with change.
+
+- `prepare` refuses a fee level that cannot pay the network before reserving
+  or proving anything. It checks against the minimum relay fee, or against
+  `feeRatePerKvB` when the application passes it.
+- New exports: `poolPoseidonWork`, `poolVirtualSize`, `poolRequiredFee`,
+  `assertPoolFee`, `POOL_FORMS`, `WORK_WEIGHT_PER_POSEIDON_PERMUTATION` and
+  `POOL_MIN_RELAY_FEE_PER_KVB`. Use `poolRequiredFee` to offer only the fee
+  levels that cover an operation.
+- When the node refuses a transaction for its fee, the error now gives the
+  virtual size the node priced.
+
+The minimum fee of each operation is in
+[Transaction lifecycle](docs/transaction-lifecycle.md#1-request-the-operation).
+
 ## 0.4.0: C7 only
 
 0.4.0 removes the C4, C5 and C6 pools. The C7 runtime, which used to live in
@@ -204,9 +224,10 @@ await pool.openJournal({ create: firstUseOnThisDevice });   // see below
 const { scan } = await pool.scan();
 showBalance(scan.result.balanceAtomic, scan.result.spendableAtomic);
 
-// Pay 200 XNA from one of the wallet's notes. The worker adds the change.
+// Pay 200 XNA from one of the wallet's notes. The worker adds the change, so
+// this is a T2 transaction: 0.2 XNA is the lowest fee level that covers it.
 const prepared = await pool.prepare({
-  action: 'transfer', note: scan.result.notes[0].cm, fee: '10000000',
+  action: 'transfer', note: scan.result.notes[0].cm, fee: '20000000',
   recipients: [{ recipient: 'tnzk1...', amountAtomic: '20000000000' }],
 });
 const tx = prepared.transaction;
@@ -215,6 +236,17 @@ const { txid } = await admitTransaction(rpc, tx.raw);       // testmempoolaccept
 await pool.broadcastAttempt(prepared.operationId);          // record the attempt before sending
 await publishTransaction(rpc, { genesis: config.deployment.genesis }, { raw: tx.raw, txid, points: tx.inputPoints });
 ```
+
+The pool fee pays the network fee of the transaction. From the NIP-028 height
+(testnet from block 10) the Poseidon work of a pool transaction counts in its
+virtual size, 20 vbytes per permutation. The work alone weighs from 3,460
+vbytes (a withdrawal without change) to 17,980 (a T3 transfer, which at the
+minimum relay fee of 0.01 XNA per 1,000 vbytes needs 0.1798 XNA). `prepare` refuses a fee level that
+cannot pay it before reserving or proving anything; pass `feeRatePerKvB`
+(satoshis per 1,000 vbytes) to check against the node's current rate instead
+of the minimum. `poolRequiredFee(operation, { feeRatePerKvB })` gives the
+minimum fee of an operation (`'D'`, `'W'`, `'T1'`–`'T3'`, `'J2'`) on the main
+thread, to offer only the levels that cover it.
 
 A deposit spends one confirmed transparent coin worth exactly the amount
 plus the fee. Pass it as `funding` (the 36-byte outpoint in hex),

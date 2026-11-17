@@ -64,10 +64,19 @@ export async function recheckInputs(rpc, manifest, points) {
   }
 }
 
+/** The node's reason, with the size it priced when the fee was short: from
+ *  the NIP-028 height on it includes the script work. */
+function rejection(result, fallback) {
+  const reason = result?.['reject-reason'] ?? fallback;
+  if (/fee not met/.test(reason) && Number.isSafeInteger(result?.vsize))
+    return `${reason} (${result.vsize} vbytes with the script work; choose a higher fee)`;
+  return reason;
+}
+
 /** testmempoolaccept, then decode. Nothing is broadcast. */
 export async function admitTransaction(rpc, raw) {
   const check = await rpc('testmempoolaccept', [[raw]]);
-  if (!check?.[0]?.allowed) throw new Error(check?.[0]?.['reject-reason'] ?? 'Node did not accept the prepared transaction');
+  if (!check?.[0]?.allowed) throw new Error(rejection(check?.[0], 'Node did not accept the prepared transaction'));
   const decoded = await rpc('decoderawtransaction', [raw]);
   return { txid: decoded.txid, decoded };
 }
@@ -95,7 +104,7 @@ export async function inspectFundingTransaction(rpc, raw) {
 export async function publishTransaction(rpc, manifest, { raw, txid, points }, { onBroadcast } = {}) {
   await recheckInputs(rpc, manifest, points);
   const check = await rpc('testmempoolaccept', [[raw]]);
-  if (!check?.[0]?.allowed) throw new Error(check?.[0]?.['reject-reason'] ?? 'Transaction is no longer admissible');
+  if (!check?.[0]?.allowed) throw new Error(rejection(check?.[0], 'Transaction is no longer admissible'));
   const decoded = await rpc('decoderawtransaction', [raw]);
   if (decoded?.txid !== txid) throw new Error('Prepared transaction ID does not match its bytes');
   onBroadcast?.(txid);

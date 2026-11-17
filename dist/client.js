@@ -14,16 +14,23 @@ import {
   publishTransaction,
   recheckInputs,
   withdrawalScript
-} from "./chunks/chunk-Y3V4NVG2.js";
+} from "./chunks/chunk-HJR5JWN5.js";
 import {
   ATOMIC_PER_XNA,
   MAX_ATOMIC,
+  POOL_FORMS,
+  POOL_MIN_RELAY_FEE_PER_KVB,
+  WORK_WEIGHT_PER_POSEIDON_PERMUTATION,
+  assertPoolFee,
   c7Intent,
   formatXna,
   parseXna,
+  poolPoseidonWork,
+  poolRequiredFee,
+  poolVirtualSize,
   rpcAmountToSatoshis,
   validateC7Deployment
-} from "./chunks/chunk-WIDDQ5UR.js";
+} from "./chunks/chunk-CDKZ2CUX.js";
 export {
   ATOMIC_PER_XNA,
   C7WorkerClient as C6WorkerClient,
@@ -32,9 +39,13 @@ export {
   IndexedDbJournalStore as IndexedDbSponsorStore,
   LEGACY_P2PKH,
   MAX_ATOMIC,
+  POOL_FORMS,
+  POOL_MIN_RELAY_FEE_PER_KVB,
   POOL_READ_RPC_METHODS,
+  WORK_WEIGHT_PER_POSEIDON_PERMUTATION,
   admitTransaction,
   assertPoolChain,
+  assertPoolFee,
   c7Intent,
   checkPoolCoin,
   confirmedPoolCoins,
@@ -43,6 +54,9 @@ export {
   inspectFundingTransaction,
   isPoolReadRpc,
   parseXna,
+  poolPoseidonWork,
+  poolRequiredFee,
+  poolVirtualSize,
   publicationStatus,
   publishTransaction,
   recheckInputs,

@@ -41,10 +41,14 @@ __export(index_exports, {
   NZK_FAMILIES: () => NZK_FAMILIES,
   NZK_HRP: () => NZK_HRP,
   NZK_MAX_GAP: () => NZK_MAX_GAP,
+  POOL_FORMS: () => POOL_FORMS,
+  POOL_MIN_RELAY_FEE_PER_KVB: () => POOL_MIN_RELAY_FEE_PER_KVB,
   POOL_READ_RPC_METHODS: () => POOL_READ_RPC_METHODS,
   RESET_TESTNET_GENESIS: () => RESET_TESTNET_GENESIS,
+  WORK_WEIGHT_PER_POSEIDON_PERMUTATION: () => WORK_WEIGHT_PER_POSEIDON_PERMUTATION,
   admitTransaction: () => admitTransaction,
   assertPoolChain: () => assertPoolChain,
+  assertPoolFee: () => assertPoolFee,
   bech32mDecode: () => bech32mDecode,
   bech32mEncode: () => bech32mEncode,
   buildC6Transaction: () => buildC7Transaction,
@@ -80,6 +84,9 @@ __export(index_exports, {
   noteNullifier: () => noteNullifier,
   openVault: () => openVault,
   parseXna: () => parseXna,
+  poolPoseidonWork: () => poolPoseidonWork,
+  poolRequiredFee: () => poolRequiredFee,
+  poolVirtualSize: () => poolVirtualSize,
   poseidonBytes: () => poseidonBytes,
   poseidonPermutation: () => poseidonPermutation,
   publicationStatus: () => publicationStatus,
@@ -5912,13 +5919,13 @@ function equalBytes2(a, b) {
 function copyBytes2(bytes6) {
   return Uint8Array.from(abytes4(bytes6));
 }
-function asciiToBytes(ascii) {
-  if (typeof ascii !== "string")
-    throw new TypeError("ascii string expected, got " + typeof ascii);
-  return Uint8Array.from(ascii, (c, i) => {
+function asciiToBytes(ascii2) {
+  if (typeof ascii2 !== "string")
+    throw new TypeError("ascii string expected, got " + typeof ascii2);
+  return Uint8Array.from(ascii2, (c, i) => {
     const charCode = c.charCodeAt(0);
     if (c.length !== 1 || charCode > 127) {
-      throw new RangeError(`string contains non-ASCII character "${ascii[i]}" with code ${charCode} at position ${i}`);
+      throw new RangeError(`string contains non-ASCII character "${ascii2[i]}" with code ${charCode} at position ${i}`);
     }
     return charCode;
   });
@@ -8774,9 +8781,15 @@ async function recheckInputs(rpc, manifest, points) {
     if (!await rpc("gettxout", [p.txid, p.vout, true])) throw new Error("An input was spent while preparing. Refresh and rebuild the transaction.");
   }
 }
+function rejection(result, fallback) {
+  const reason = result?.["reject-reason"] ?? fallback;
+  if (/fee not met/.test(reason) && Number.isSafeInteger(result?.vsize))
+    return `${reason} (${result.vsize} vbytes with the script work; choose a higher fee)`;
+  return reason;
+}
 async function admitTransaction(rpc, raw) {
   const check = await rpc("testmempoolaccept", [[raw]]);
-  if (!check?.[0]?.allowed) throw new Error(check?.[0]?.["reject-reason"] ?? "Node did not accept the prepared transaction");
+  if (!check?.[0]?.allowed) throw new Error(rejection(check?.[0], "Node did not accept the prepared transaction"));
   const decoded = await rpc("decoderawtransaction", [raw]);
   return { txid: decoded.txid, decoded };
 }
@@ -8796,7 +8809,7 @@ async function inspectFundingTransaction(rpc, raw) {
 async function publishTransaction(rpc, manifest, { raw, txid, points }, { onBroadcast } = {}) {
   await recheckInputs(rpc, manifest, points);
   const check = await rpc("testmempoolaccept", [[raw]]);
-  if (!check?.[0]?.allowed) throw new Error(check?.[0]?.["reject-reason"] ?? "Transaction is no longer admissible");
+  if (!check?.[0]?.allowed) throw new Error(rejection(check?.[0], "Transaction is no longer admissible"));
   const decoded = await rpc("decoderawtransaction", [raw]);
   if (decoded?.txid !== txid) throw new Error("Prepared transaction ID does not match its bytes");
   onBroadcast?.(txid);
@@ -8952,6 +8965,72 @@ function c7Intent(raw, deployment) {
   const d = validateC7Deployment(deployment), tx = readC7RawTransaction(raw), parsed = describe(tx, d);
   if (tx.locktime || tx.refs.length || tx.inputs.some((i) => i.sequence !== 4294967295)) throw Error("C7 transaction fixed fields changed");
   return { operationId: parsed.operationId, pool: d.commitment, nullifiers: parsed.nfs };
+}
+
+// src/pool-fee.js
+var POOL_FORMS = Object.freeze([
+  "D0",
+  "D1",
+  "T1",
+  "T2",
+  "T3",
+  "W_partial_no_change",
+  "W_partial_change",
+  "W_full_no_change",
+  "J2"
+]);
+var WORK_WEIGHT_PER_POSEIDON_PERMUTATION = 80;
+var POOL_MIN_RELAY_FEE_PER_KVB = 1000000n;
+var PUBLICATION_SIZE = 4096;
+var permutations = (bytes6) => Math.floor(bytes6 / 62) + 1;
+var ascii = (text4) => new TextEncoder().encode(text4).length;
+function transitionWork(index) {
+  const outputs = index < 2 || index === 6 || index === 8 ? 1 : index < 5 ? index - 1 : 0;
+  const spend = index >= 2 ? 1 : 0, nullifiers = index === 8 ? 2 : spend;
+  return 6 + 134 * nullifiers + 198 * outputs + 32 * spend + 64 * (outputs > 0 ? 1 : 0) + (index < 2 ? 1 : 0);
+}
+function poolPoseidonWork(form) {
+  const index = POOL_FORMS.indexOf(form);
+  if (index < 0) throw new Error("Unknown pool transaction form: " + form);
+  let work = transitionWork(index);
+  if (form !== "W_partial_no_change" && form !== "W_full_no_change") {
+    const tag = form === "J2" ? ascii("NeuraiPoolC6/J2/data") : ascii("NIP045/dat");
+    work += permutations(tag) + 2 * permutations(32 + PUBLICATION_SIZE / 2);
+  }
+  if (form === "D0" || form === "D1") work += permutations(ascii("NIP045/dep") + 8 + 32);
+  if (form.startsWith("W_")) work += permutations(ascii("NeuraiPoolC6/pay") + 1 + 34);
+  return work;
+}
+var BASE_VSIZE = Object.freeze({ D: 4100, W: 4800, T1: 4600, T2: 5400, T3: 6200, J2: 6200 });
+var OPERATION_FORMS = Object.freeze({
+  D: ["D0", "D1"],
+  W: ["W_partial_no_change", "W_partial_change", "W_full_no_change"],
+  T1: ["T1"],
+  T2: ["T2"],
+  T3: ["T3"],
+  J2: ["J2"]
+});
+function poolVirtualSize(operation, { form, pqFunding = false } = {}) {
+  const forms3 = OPERATION_FORMS[operation];
+  if (!forms3) throw new Error("Unknown pool operation: " + operation);
+  if (form !== void 0 && !forms3.includes(form)) throw new Error(`Form ${form} is not a ${operation} transaction`);
+  const work = Math.max(...(form === void 0 ? forms3 : [form]).map(poolPoseidonWork));
+  const base = BASE_VSIZE[operation] + (operation === "D" && pqFunding ? 1e3 : 0);
+  return Math.max(base, Math.ceil(work * WORK_WEIGHT_PER_POSEIDON_PERMUTATION / 4));
+}
+function poolRequiredFee(operation, { feeRatePerKvB = POOL_MIN_RELAY_FEE_PER_KVB, form, pqFunding = false } = {}) {
+  const rate = BigInt(feeRatePerKvB);
+  if (rate < 0n) throw new Error("Negative fee rate");
+  const vsize = BigInt(poolVirtualSize(operation, { form, pqFunding }));
+  return (vsize * rate + 999n) / 1000n;
+}
+function assertPoolFee(operation, fee, options = {}) {
+  const required = poolRequiredFee(operation, options);
+  if (BigInt(fee) < required) {
+    const vsize = poolVirtualSize(operation, options);
+    throw new Error(`The pool fee (${formatXna(BigInt(fee))} XNA) does not cover the network fee of this ${options.form ?? operation} transaction (${formatXna(required)} XNA for ${vsize} vbytes with its Poseidon work); choose a higher fee`);
+  }
+  return required;
 }
 
 // src/journal-store.js
@@ -10910,6 +10989,8 @@ function startC7PoolWorker({
     }
     live(token);
     if (!artifacts.forms[plan.operation]) throw Error("C7 missing operation parameters");
+    const txForm = plan.operation === "W" ? plan.created?.length ? "W_partial_change" : "W_partial_no_change" : void 0;
+    assertPoolFee(plan.operation, data.fee, { form: txForm, ...data.feeRatePerKvB === void 0 ? {} : { feeRatePerKvB: data.feeRatePerKvB } });
     let operationId;
     if (durableJournal) operationId = await journal.reserve({ action: data.action, resources: plan.resources, funding: data.action === "deposit" ? data.fundingPoint : void 0 });
     live(token);
@@ -11108,10 +11189,14 @@ function startC7PoolWorker({
   NZK_FAMILIES,
   NZK_HRP,
   NZK_MAX_GAP,
+  POOL_FORMS,
+  POOL_MIN_RELAY_FEE_PER_KVB,
   POOL_READ_RPC_METHODS,
   RESET_TESTNET_GENESIS,
+  WORK_WEIGHT_PER_POSEIDON_PERMUTATION,
   admitTransaction,
   assertPoolChain,
+  assertPoolFee,
   bech32mDecode,
   bech32mEncode,
   buildC6Transaction,
@@ -11147,6 +11232,9 @@ function startC7PoolWorker({
   noteNullifier,
   openVault,
   parseXna,
+  poolPoseidonWork,
+  poolRequiredFee,
+  poolVirtualSize,
   poseidonBytes,
   poseidonPermutation,
   publicationStatus,

@@ -1163,6 +1163,72 @@ function c7Intent(raw, deployment) {
   return { operationId: parsed.operationId, pool: d.commitment, nullifiers: parsed.nfs };
 }
 
+// src/pool-fee.js
+var POOL_FORMS = Object.freeze([
+  "D0",
+  "D1",
+  "T1",
+  "T2",
+  "T3",
+  "W_partial_no_change",
+  "W_partial_change",
+  "W_full_no_change",
+  "J2"
+]);
+var WORK_WEIGHT_PER_POSEIDON_PERMUTATION = 80;
+var POOL_MIN_RELAY_FEE_PER_KVB = 1000000n;
+var PUBLICATION_SIZE = 4096;
+var permutations = (bytes2) => Math.floor(bytes2 / 62) + 1;
+var ascii = (text) => new TextEncoder().encode(text).length;
+function transitionWork(index) {
+  const outputs = index < 2 || index === 6 || index === 8 ? 1 : index < 5 ? index - 1 : 0;
+  const spend = index >= 2 ? 1 : 0, nullifiers = index === 8 ? 2 : spend;
+  return 6 + 134 * nullifiers + 198 * outputs + 32 * spend + 64 * (outputs > 0 ? 1 : 0) + (index < 2 ? 1 : 0);
+}
+function poolPoseidonWork(form) {
+  const index = POOL_FORMS.indexOf(form);
+  if (index < 0) throw new Error("Unknown pool transaction form: " + form);
+  let work = transitionWork(index);
+  if (form !== "W_partial_no_change" && form !== "W_full_no_change") {
+    const tag = form === "J2" ? ascii("NeuraiPoolC6/J2/data") : ascii("NIP045/dat");
+    work += permutations(tag) + 2 * permutations(32 + PUBLICATION_SIZE / 2);
+  }
+  if (form === "D0" || form === "D1") work += permutations(ascii("NIP045/dep") + 8 + 32);
+  if (form.startsWith("W_")) work += permutations(ascii("NeuraiPoolC6/pay") + 1 + 34);
+  return work;
+}
+var BASE_VSIZE = Object.freeze({ D: 4100, W: 4800, T1: 4600, T2: 5400, T3: 6200, J2: 6200 });
+var OPERATION_FORMS = Object.freeze({
+  D: ["D0", "D1"],
+  W: ["W_partial_no_change", "W_partial_change", "W_full_no_change"],
+  T1: ["T1"],
+  T2: ["T2"],
+  T3: ["T3"],
+  J2: ["J2"]
+});
+function poolVirtualSize(operation, { form, pqFunding = false } = {}) {
+  const forms2 = OPERATION_FORMS[operation];
+  if (!forms2) throw new Error("Unknown pool operation: " + operation);
+  if (form !== void 0 && !forms2.includes(form)) throw new Error(`Form ${form} is not a ${operation} transaction`);
+  const work = Math.max(...(form === void 0 ? forms2 : [form]).map(poolPoseidonWork));
+  const base = BASE_VSIZE[operation] + (operation === "D" && pqFunding ? 1e3 : 0);
+  return Math.max(base, Math.ceil(work * WORK_WEIGHT_PER_POSEIDON_PERMUTATION / 4));
+}
+function poolRequiredFee(operation, { feeRatePerKvB = POOL_MIN_RELAY_FEE_PER_KVB, form, pqFunding = false } = {}) {
+  const rate = BigInt(feeRatePerKvB);
+  if (rate < 0n) throw new Error("Negative fee rate");
+  const vsize = BigInt(poolVirtualSize(operation, { form, pqFunding }));
+  return (vsize * rate + 999n) / 1000n;
+}
+function assertPoolFee(operation, fee, options = {}) {
+  const required = poolRequiredFee(operation, options);
+  if (BigInt(fee) < required) {
+    const vsize = poolVirtualSize(operation, options);
+    throw new Error(`The pool fee (${formatXna(BigInt(fee))} XNA) does not cover the network fee of this ${options.form ?? operation} transaction (${formatXna(required)} XNA for ${vsize} vbytes with its Poseidon work); choose a higher fee`);
+  }
+  return required;
+}
+
 export {
   BN254_SCALAR_FIELD,
   encodeField,
@@ -1208,6 +1274,13 @@ export {
   formatXna,
   readC7RawTransaction,
   validateC7Deployment,
-  c7Intent
+  c7Intent,
+  POOL_FORMS,
+  WORK_WEIGHT_PER_POSEIDON_PERMUTATION,
+  POOL_MIN_RELAY_FEE_PER_KVB,
+  poolPoseidonWork,
+  poolVirtualSize,
+  poolRequiredFee,
+  assertPoolFee
 };
-//# sourceMappingURL=chunk-WIDDQ5UR.js.map
+//# sourceMappingURL=chunk-CDKZ2CUX.js.map
