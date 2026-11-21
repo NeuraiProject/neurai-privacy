@@ -123,3 +123,17 @@ test('C7 scanner refuses other identities, other chains and a wrong birth', asyn
   const noBurn = async (method, params) => { const r = await chain.rpc(method, params); if (method === 'getblock' && r.height === deployment.anchor.height) r.tx[0].vout.pop(); return r; };
   await assert.rejects(sdk.scanC7Pool({ rpc: noBurn, deployment, identity: identity('A'), strategy: 'blocks' }), /must burn/);
 });
+
+test('testnet C7TEST1106A birth matches the application pins at height 1547', () => {
+  const pin = JSON.parse(readFileSync(new URL('./fixtures/c7-testnet-1547.json', import.meta.url)));
+  const d = sdk.validateC7Deployment(pin.deployment);
+  assert.equal(pin.manifest.identity, 'C7TEST1106A#POOL');
+  assert.equal(d.anchor.height, 1547);
+  assert.equal(d.anchor.outpoint, 'a226e8ebc29d663fa25a0145d8d20743fdd5c38c348b531f516af29a6114457d:0');
+  assert.equal(d.genesis, '000000c710413a4265a996d30c86043aedef6a563900f1bc43fea61d5b2dc77d');
+  assert.equal(pin.manifest.network, pin.expectedGenesis);
+  assert.equal(Buffer.from(d.genesis, 'hex').reverse().toString('hex'), pin.expectedGenesis);
+  assert.equal(pin.manifest.commitment, pin.expectedCommitment);
+  assert.equal(d.commitment, pin.expectedCommitment);
+  assert.equal(Buffer.from(sdk.c7PoolDomain({ genesis: d.genesis, emission: d.emission, identity: pin.manifest.identity })).toString('hex'), pin.domain);
+});
