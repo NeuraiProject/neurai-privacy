@@ -1,3 +1,4 @@
+/* Test helper: the scan cache of neurai-privacy 0.4.x, which the reference scanner (c7-reference-scan.js) uses. */
 /* Disposable, authenticated scan state. This cache never replaces the durable
  * operation journal or releases reservations. Only completed, chain-checked
  * scans are saved. Check the captured block again before using any snapshot.

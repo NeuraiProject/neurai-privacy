@@ -17,9 +17,12 @@ transaction layout used below.
 ## 0. Open the wallet
 
 ```js
+import { c7WalletBirth, c7PoolDownloadEstimate } from '@neuraiproject/neurai-privacy/client';
+
+const pool = new C7WorkerClient({ worker, rpc, store, onStage, onScan });
 await pool.derive({ mnemonic, passphrase, zkPassphrase, family: 'legacy', account: 0 });
-await pool.openJournal();          // or { create: true } on first use, or { backup }
-const { scan } = await pool.scan();
+await pool.openJournal();          // or { create: true, birth } on first use, or { backup }
+const { scan } = await pool.scan({ detectionBudgetMs: 4000 });
 ```
 
 `openJournal()` fails with `C6 private journal missing: restore the encrypted
@@ -29,6 +32,30 @@ wallet was used on another device, restore its latest backup with
 `openJournal({ backup })` there instead; a restore never overwrites existing
 history. Without a journal the worker can still scan (`historyReady: false`)
 but reports no spendable balance and cannot prepare.
+
+**Birth block.** When the application has just made the words, it can take
+`c7WalletBirth(rpc)`, the block 10 below the node's tip, and pass it as
+`openJournal({ create: true, birth })`. No note of a wallet can be older
+than its words, so its scans skip the records of older pool history. Never
+give one for imported words: they may have received notes before. If they
+did, `pool.forgetBirth()` makes the next scans search the whole history.
+
+**First download.** The first scan of a wallet on a device reads the sealed
+history of the pool: about 100 kB for every 1024 transitions, plus 250 kB
+for every 1024 transitions after the birth block, or for all of them
+without one. `c7PoolDownloadEstimate(rpc, deployment, { birthHeight })`
+gives `{chunks, bytes}`, or null when the node serves no chunks, so that an
+application on mobile data can ask before it starts. Later scans read only
+what is new.
+
+**Scans in slices.** `scan({ detectionBudgetMs })` bounds the time one call
+spends searching older history for the wallet's notes. Call it again until
+`scan.result.status.detectionComplete` is true; each call goes on where the
+last one stopped, and the wallet can pay with the notes found so far. Each
+call posts two balances to `onScan`: the one read before the spends of the
+pool are verified, and the verified one. Show them as the three states of
+[chain scanning](chain-scanning.md#the-three-states-of-a-scan): provisional,
+ready to pay, and complete.
 
 ## 1. Request the operation
 
@@ -108,7 +135,9 @@ nothing leaves the worker.
    changed the prepared intent.
 6. **Rescan and relocate.** Proving can take minutes, so the worker scans
    again and builds the transaction against the latest confirmed state
-   (`buildC7Transaction`). For a deposit it reads the funding coin with
+   (`buildC7Transaction`). It keeps the public trees of the pool in memory
+   from one transaction to the next and applies only the transitions
+   confirmed since. For a deposit it reads the funding coin with
    `gettxout`; it must be confirmed and match the packet.
 7. **Save.** The journal saves the packet, the proof and the transaction
    before the worker returns them.

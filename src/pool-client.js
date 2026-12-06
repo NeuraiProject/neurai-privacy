@@ -10,7 +10,7 @@ const STRICT_SCRIPT = /^(?:52|53)20[0-9a-f]{64}$/;
 const accepts = script => LEGACY_P2PKH.test(script) || STRICT_SCRIPT.test(script);
 /** Read-only methods the pool worker may ask the main thread to forward. */
 export const POOL_READ_RPC_METHODS = Object.freeze(['getblockchaininfo', 'getblockhash', 'getbestblockhash', 'getblockcount', 'getblock',
-  'getrawtransaction', 'gettxout', 'getspentinfo', 'getprivacypoolupdates']);
+  'getrawtransaction', 'gettxout', 'getspentinfo', 'getprivacypoolupdates', 'getprivacypoolchunks', 'getprivacypoolchunk']);
 export function isPoolReadRpc(method) { return POOL_READ_RPC_METHODS.includes(method); }
 
 function message(error) {

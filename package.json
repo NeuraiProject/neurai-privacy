@@ -1,6 +1,6 @@
 {
   "name": "@neuraiproject/neurai-privacy",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "Private XNA payments on Neurai: private wallets from the wallet words, nzk addresses and zero-knowledge proofs built on the device",
   "repository": {
     "type": "git",
@@ -64,7 +64,8 @@
     "./worker": {
       "types": "./dist/worker.d.ts",
       "default": "./dist/worker.js"
-    }
+    },
+    "./view-tag-worker": "./dist/c7-view-tag-worker.js"
   },
   "files": [
     "dist",

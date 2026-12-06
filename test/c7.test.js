@@ -1,13 +1,22 @@
 /* C7 notes against the vectors of the Neurai-DePIN reference (contrib/privacypool/privacy-c7,
  * src/test/data/privacy_c7_vectors.json): every intermediate value, both scanners, the
- * negative cases with their reason, nzk v3 addresses and C7 publications. */
+ * negative cases with their reason, nzk v3 addresses and C7 publications. The compact rows
+ * of the pool history and their records come from src/test/data/privacy_pool_rows.json
+ * (c7-compact-v2; c7-compact-rows-v1.json keeps the rows of nodes from before 2026-12), and
+ * the two parts of sealed chunks from src/test/data/privacy_pool_chunks.json. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import * as sdk from '../src/index.js';
 import { decodeC7Publication, encodeC7Publication } from '../src/c7-publication.js';
+import { createHash } from 'node:crypto';
+import { C7_COMPACT_FORMAT, decodeC7CompactRow } from '../src/c7-scan.js';
+import { C7_COMPACT_FORMAT_V1, encodeC7CompactRow, decodeC7StatePart, encodeC7StatePart, decodeC7RecordsPart, encodeC7RecordsPart } from '../src/c7-pool-format.js';
 
 const v = JSON.parse(readFileSync(new URL('./fixtures/c7-vectors.json', import.meta.url)));
+const compact = JSON.parse(readFileSync(new URL('./fixtures/c7-compact-rows.json', import.meta.url)));
+const compactV1 = JSON.parse(readFileSync(new URL('./fixtures/c7-compact-rows-v1.json', import.meta.url)));
+const chunkVectors = JSON.parse(readFileSync(new URL('./fixtures/c7-pool-chunks.json', import.meta.url)));
 const hex = b => Buffer.from(b).toString('hex');
 const unhex = s => new Uint8Array(Buffer.from(s, 'hex'));
 const inst = v.instance;
@@ -73,6 +82,138 @@ test('C7 negatives fail for the expected reason in both scanners', () => {
     assert.equal(outcome(() => account.scan(record, cm, { full: false }), 'received'), n.receive, n.name + ' (receive-only)');
     assert.equal(outcome(() => account.scan(record, cm), 'owned'), n.full, n.name + ' (full)');
   }
+});
+
+test('C7 compact records give the note of the whole record', () => {
+  for (const n of v.notes) {
+    const account = accounts[n.to.account], record = unhex(n.record), cm = unhex(n.cm), short = sdk.c7CompactRecord(record);
+    assert.equal(short.length, sdk.C7_COMPACT_RECORD_BYTES);
+    assert.equal(hex(short), n.vtag.toString(16).padStart(2, '0') + n.epk + n.ct.slice(2 * 65, 2 * 180));
+    assert.deepEqual(account.scan(short, cm), account.scan(record, cm));
+    assert.deepEqual(account.scan(short, cm, { full: false, checkTag: false }), account.scan(record, cm, { full: false }));
+  }
+  assert.equal(outcome(() => sdk.c7CompactRecord(unhex(v.notes[0].record).subarray(1)), 'compact'), 'record-length');
+  assert.equal(outcome(() => sdk.c7CompactRecord(Uint8Array.of(1, ...unhex(v.notes[0].record).subarray(1))), 'compact'), 'record-version');
+});
+
+test('C7 compact records: both scanners agree with the reference on every shared record', () => {
+  assert.equal(compact.format, C7_COMPACT_FORMAT);
+  assert.equal(compact.records.length, v.notes.length + v.negatives.length - 2, 'every record that a row can carry');
+  const changed = {};
+  for (const r of compact.records) {
+    const account = accounts[r.account], record = unhex(r.compact), cm = unhex(r.cm);
+    assert.equal(outcome(() => account.scan(record, cm, { full: false }), 'received'), r.receive, r.name + ' (receive-only)');
+    assert.equal(outcome(() => account.scan(record, cm), 'owned'), r.full, r.name + ' (full)');
+    if (r.receive === 'received') {
+      const found = account.scan(record, cm, { full: false });
+      assert.deepEqual([found.chain, found.index, String(found.amountAtomic)], [r.branch, r.index, r.amount]);
+    }
+    if (r.full === 'owned') assert.equal(hex(account.scan(record, cm).nf), r.nf);
+    const whole = v.negatives.find(n => n.name === r.name);
+    if (whole && whole.full !== r.full) changed[r.name] = r.full;
+  }
+  // Without the authentication tag the same records are refused by the checks of the note itself.
+  assert.deepEqual(changed, { 'ct-altered': 'cm-mismatch', 'cm-other-in-publication': 'cm-mismatch', 'note-other-instance': 'cm-mismatch',
+    'vtag-collision': 'note-malformed' });
+});
+
+test('C7 compact records: every bit that a row keeps is checked', () => {
+  const n = v.notes[0], account = accounts[n.to.account], cm = unhex(n.cm), short = sdk.c7CompactRecord(unhex(n.record));
+  assert.equal(account.scan(short, cm).status, 'owned');
+  const reasons = new Set();
+  for (let bit = 0; bit < 8 * short.length; bit++) {
+    const altered = short.slice();
+    altered[bit >> 3] ^= 1 << (bit & 7);
+    const reason = outcome(() => account.scan(altered, cm), 'owned');
+    assert.notEqual(reason, 'owned', 'bit ' + bit);
+    reasons.add(reason);
+    // Without the view tag filter (its byte is then not read) the note still has to be the one that was committed.
+    if (bit % 8 === 0 && bit >= 8) assert.notEqual(outcome(() => account.scan(altered, cm, { full: false, checkTag: false }), 'received'), 'received', 'bit ' + bit);
+  }
+  for (const reason of ['vtag-mismatch', 'pk_d-mismatch', 'epk-mismatch', 'cm-mismatch']) assert.ok(reasons.has(reason), reason);
+  assert.equal(outcome(() => account.scan(short, unhex(v.notes[1].cm)), 'owned'), 'cm-mismatch');
+  for (const size of [147, 149, 229, 231]) assert.equal(outcome(() => account.scan(new Uint8Array(size), cm), 'owned'), 'record-length');
+});
+
+test('C7 compact rows: one row per form of the shared vectors', () => {
+  assert.deepEqual(compact.rows.map(r => r.row.length / 2), [213, 213, 249, 429, 609, 37, 249, 37, 281]);
+  for (const r of compact.rows) {
+    const row = decodeC7CompactRow(unhex(r.row));
+    assert.deepEqual([row.form, row.rootIndex, row.nfs.map(hex), row.cms.map(hex), row.noteRoot && hex(row.noteRoot), row.records.map(hex)],
+      [r.form, r.root_index, r.nullifiers, r.commitments, r.note_root ?? null, r.records.map(record => hex(sdk.c7CompactRecord(unhex(record))))]);
+    assert.equal(hex(encodeC7CompactRow(row)), r.row);
+    // Without records: the row as a state part keeps it.
+    const bare = decodeC7CompactRow(encodeC7CompactRow(row, { records: false }), C7_COMPACT_FORMAT, { records: false });
+    assert.deepEqual([bare.form, bare.nfs.map(hex), bare.cms.map(hex), bare.noteRoot && hex(bare.noteRoot), bare.records], [row.form, row.nfs.map(hex), row.cms.map(hex), row.noteRoot && hex(row.noteRoot), null]);
+  }
+  const t2 = unhex(compact.rows[3].row), j2 = unhex(compact.rows[8].row), bad = (row, edit) => { const copy = row.slice(); return edit(copy) ?? copy; };
+  assert.throws(() => decodeC7CompactRow(new Uint8Array(0)), /compact row form/);
+  assert.throws(() => decodeC7CompactRow(bad(t2, row => { row[0] = 9; })), /compact row form/);
+  assert.throws(() => decodeC7CompactRow(bad(t2, row => { row[0] = 2; })), /compact row length/);
+  assert.throws(() => decodeC7CompactRow(t2.subarray(0, t2.length - 1)), /compact row length/);
+  assert.throws(() => decodeC7CompactRow(Uint8Array.of(...t2, 0)), /compact row length/);
+  assert.throws(() => decodeC7CompactRow(bad(t2, row => { row.fill(0, 5, 37); })), /compact row values/);
+  assert.throws(() => decodeC7CompactRow(bad(t2, row => { row.fill(0xff, 37, 69); })), /compact row values/);
+  // T2: form, root index, one nullifier, two commitments, then the note root.
+  assert.throws(() => decodeC7CompactRow(bad(t2, row => { row.fill(0xff, 101, 133); })), /compact row values/);
+  assert.throws(() => decodeC7CompactRow(bad(j2, row => { row.copyWithin(37, 5, 37); })), /compact row nullifiers/);
+  assert.throws(() => decodeC7CompactRow(compact.rows[0].row), /compact row form/);
+  assert.throws(() => decodeC7CompactRow(t2, 'c7-compact-v3'), /compact row format/);
+  // A v2 row is not a v1 row: the note root makes it longer.
+  assert.throws(() => decodeC7CompactRow(t2, C7_COMPACT_FORMAT_V1), /compact row length/);
+});
+
+test('C7 compact rows of nodes from before 2026-12 (c7-compact-v1) are still read', () => {
+  assert.equal(compactV1.format, C7_COMPACT_FORMAT_V1);
+  assert.deepEqual(compactV1.rows.map(r => r.row.length / 2), [181, 181, 217, 397, 577, 37, 217, 37, 249]);
+  compactV1.rows.forEach((r, i) => {
+    const row = decodeC7CompactRow(unhex(r.row), C7_COMPACT_FORMAT_V1), v2 = decodeC7CompactRow(unhex(compact.rows[i].row));
+    assert.deepEqual([row.form, row.rootIndex, row.nfs.map(hex), row.cms.map(hex), row.noteRoot, row.records.map(hex)],
+      [r.form, r.root_index, r.nullifiers, r.commitments, null, r.records.map(record => hex(sdk.c7CompactRecord(unhex(record))))]);
+    assert.deepEqual([row.form, row.nfs.map(hex), row.cms.map(hex), row.records.map(hex)], [v2.form, v2.nfs.map(hex), v2.cms.map(hex), v2.records.map(hex)]);
+    assert.equal(hex(encodeC7CompactRow(row, { format: C7_COMPACT_FORMAT_V1 })), r.row);
+  });
+});
+
+test('C7 pool chunks: the state and records parts of the shared vectors', () => {
+  assert.equal(chunkVectors.format, C7_COMPACT_FORMAT);
+  assert.deepEqual(chunkVectors.chunks.map(c => c.rows.length), [4, 4, 4]);
+  let previous = '00'.repeat(32);
+  for (const c of chunkVectors.chunks) {
+    const stateBytes = unhex(c.state_data), recordBytes = unhex(c.records_data);
+    assert.equal(createHash('sha256').update(stateBytes).digest('hex'), c.state);
+    assert.equal(createHash('sha256').update(recordBytes).digest('hex'), c.records);
+    const part = decodeC7StatePart(stateBytes);
+    assert.deepEqual([part.format, part.poolId, part.index, part.previous, hex(part.opening), part.columns.count], [C7_COMPACT_FORMAT, c.pool_id, c.index, c.previous, c.opening, c.rows.length]);
+    assert.equal(c.previous, previous); previous = c.state;
+    const records = decodeC7RecordsPart(recordBytes);
+    assert.deepEqual([records.poolId, records.index, records.state, records.count], [c.pool_id, c.index, c.state, c.rows.length]);
+    c.rows.forEach((r, i) => {
+      const row = decodeC7CompactRow(unhex(r.row)), columns = part.columns.row(i), [r0, r1] = [i ? records.recordEnd[i - 1] : 0, records.recordEnd[i]];
+      assert.deepEqual([columns.form, columns.rootIndex, columns.nfs.map(hex), columns.cms.map(hex), columns.noteRoot && hex(columns.noteRoot)],
+        [row.form, row.rootIndex, row.nfs.map(hex), row.cms.map(hex), row.noteRoot && hex(row.noteRoot)]);
+      assert.deepEqual([records.heights[i], records.txids[i], hex(records.records.subarray(148 * r0, 148 * r1))], [r.height, r.txid, row.records.map(hex).join('')]);
+    });
+    // The writers give the same bytes.
+    assert.equal(hex(encodeC7StatePart({ poolId: part.poolId, index: part.index, previous: part.previous, opening: part.opening, columns: part.columns })), c.state_data);
+    const rows = c.rows.map(r => ({ height: r.height, txid: r.txid, records: decodeC7CompactRow(unhex(r.row)).records }));
+    assert.equal(hex(encodeC7RecordsPart({ poolId: c.pool_id, index: c.index, state: c.state, rows })), c.records_data);
+  }
+  const whole = unhex(chunkVectors.chunks[1].state_data), records = unhex(chunkVectors.chunks[1].records_data);
+  const rowsAt = 5 + whole[4] + 32 + 4 + 32 + 145 + 4;
+  assert.throws(() => decodeC7StatePart(chunkVectors.chunks[0].state_data), /state part bytes/);
+  assert.throws(() => decodeC7StatePart(Uint8Array.of(0x4e, 0x50, 0x43, 0x32, ...whole.subarray(4))), /state part magic/);
+  assert.throws(() => decodeC7StatePart(whole.subarray(0, rowsAt - 1)), /state part truncated/);
+  assert.throws(() => decodeC7StatePart(Uint8Array.of(...whole.subarray(0, rowsAt - 4), 0, 0, 0, 0)), /state part rows/);
+  assert.throws(() => decodeC7StatePart(whole.subarray(0, rowsAt + 37)), /state part truncated/);
+  assert.throws(() => decodeC7StatePart(whole.subarray(0, whole.length - 1)), /state part truncated/);
+  assert.throws(() => decodeC7StatePart(Uint8Array.of(...whole, 0)), /state part length/);
+  // A state part of the format before: the format name is part of the bytes.
+  const v1Name = Uint8Array.from('c7-compact-v1', ch => ch.charCodeAt(0));
+  assert.throws(() => decodeC7StatePart(Uint8Array.of(...whole.subarray(0, 5), ...v1Name, ...whole.subarray(5 + whole[4]))), /state part format/);
+  assert.throws(() => decodeC7RecordsPart(Uint8Array.of(0x4e, 0x50, 0x53, 0x32, ...records.subarray(4))), /records part magic/);
+  assert.throws(() => decodeC7RecordsPart(records.subarray(0, records.length - 1)), /records part truncated/);
+  assert.throws(() => decodeC7RecordsPart(Uint8Array.of(...records, 0)), /records part length/);
 });
 
 test('C7 publications carry 230-byte records', () => {

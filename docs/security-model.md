@@ -16,7 +16,8 @@ independently audited. Do not use them for funds of value.
 | Manifest and deployment | Consistency between them and with the pinned genesis and commitment, the birth (emission spent, owner token burned), the domain derivation, every leaf against the commitment and every verification key against its hash. | That the pinned contract implements safe custody. Pinning a deployment is the application's decision. |
 | Proving files | Size and SHA-256 of every file before use. | Nothing else: a wrong file is rejected. The server can still refuse to serve them. |
 | snarkjs | Every proof is verified locally against the pinned key, and its public signals are compared with the wallet's intent. | The injected module (0.7.6) runs inside the worker and sees the private witness. |
-| Journal store | Ciphertexts are authenticated with a key derived from the wallet; writes are compare-and-swap. | That the store's compare-and-swap is atomic across tabs and durable when it resolves. `localStorage` is not; use `IndexedDbJournalStore` or an equivalent. |
+| Journal store | Ciphertexts are authenticated with a key derived from the wallet; writes are compare-and-swap. Every other entry of the pool state is named by its SHA-256 and checked on every read. | That the store's compare-and-swap is atomic across tabs and durable when it resolves. `localStorage` is not; use `IndexedDbJournalStore` or an equivalent. |
+| Chunk servers (`chunkSource`) | Every part must have the SHA-256 the node lists, and is checked as described in [chain scanning](chain-scanning.md#checks-on-compact-rows). | Nothing: a wrong part is refused and the node is asked for it. |
 | Application code | Nothing. | The worker separates secrets from page code to avoid accidental leaks. It cannot protect against malicious code in the same application, such as a compromised dependency or a script injection. |
 | Randomness | Fails if `crypto.getRandomValues` is missing. | The platform's secure random generator, used for `rho`, nonces and journal identifiers. |
 
@@ -26,8 +27,9 @@ independently audited. Do not use them for funds of value.
 | --- | --- | --- |
 | Wallet words and passphrases | Page (transparent wallet) and worker | Sent to the worker by `derive`; not kept after derivation |
 | Root, viewing key, diversifier key, spend secrets, nullifier keys | Worker | Never |
-| Note plaintexts, Merkle paths, nullifiers, witnesses | Worker | Only inside the encrypted journal and caches |
-| Journal and scan caches | Worker and store | Yes, encrypted and authenticated |
+| Note plaintexts, Merkle paths, nullifiers, witnesses | Worker | Only inside the encrypted journal and pool head |
+| Journal and pool head | Worker and store | Yes, encrypted and authenticated |
+| Pool state parts and pages | Worker and store | Yes, unencrypted: public chain data. Which of them count, and the wallet's notes, are only in the pool head |
 | Balance, own commitments and amounts, receiving addresses | Worker and page | Yes |
 | Packets, proofs and transactions | Worker and page | Yes; they become public anyway |
 | Fingerprint, `storageId` | Worker and page | Yes; local only, never publish or send to the RPC node |
@@ -81,6 +83,11 @@ reservation service.
 - **Network metadata:** the RPC node sees the client's IP address, the
   outpoints it checks and the transactions it publishes. The file server
   sees which form's files are downloaded, and when.
+- **Search range:** the node, or the server of the sealed chunks, sees which
+  records parts a wallet downloads. A wallet with a birth block asks only for
+  those after it, which tells them roughly when its words were made, and a
+  wallet that reads the pool for the first time is told apart from one that
+  follows it.
 
 ## Linking risks
 
@@ -112,6 +119,10 @@ small anonymity set even when the cryptography is correct.
   different, usually empty wallet without any error.
 - Pending operations live in the encrypted journal. Without it, the words
   recover confirmed notes but not unpublished packets.
+- A birth block makes scans skip older pool history. Given by mistake to
+  words that received notes before it, it hides those notes until
+  `forgetBirth()`; they are not lost, and a scan of the whole history finds
+  them.
 - Notes of the C4, C5 and C6 pools need those releases; 0.4.0 cannot read
   them.
 
@@ -128,4 +139,6 @@ At least these parts need independent review:
 - the commitments from verification keys to contract leaves;
 - wallet secret storage, the journal, exact amount parsing and
   reorganization recovery;
+- how the scanner binds sealed chunks, compact rows and the kept pool state
+  to the chain, and verifies the spends;
 - a real trusted setup ceremony to replace the TEST proving keys.

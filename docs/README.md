@@ -16,11 +16,11 @@ start there if you only want to use the library.
 | [How the privacy pool works](privacy-pool.md) | Notes, records, the state and reserve outputs, portable proofs, the forms and the layout of a pool transaction. |
 | [Library architecture](architecture.md) | Entry points, the page/worker split, the worker message protocol, the worker options and the module map. |
 | [Transaction lifecycle](transaction-lifecycle.md) | How a deposit, transfer, join or withdrawal is prepared, proven, relocated, signed, published and reconciled, and how to handle failures. |
-| [Chain scanning](chain-scanning.md) | How the wallet rebuilds the pool state from a node, finds its notes, survives reorganizations and resumes from encrypted caches. |
+| [Chain scanning](chain-scanning.md) | How the wallet reads the pool state from a node and sealed chunks, keeps it between sessions, finds its notes, verifies the spends and survives reorganizations. |
 | [C7 operations reference](C7-OPERATIONS.md) | Instance pins and byte order, the operation wallet, packets, public relocation, the dedicated worker and the durable journal. |
 | [C7 J2 (join) reference](C7-JOIN.md) | Joining two notes into one. |
 | [NeuraiZK/v2 wallet root](nzk-v2-derivation.md) | The byte-exact derivation of the wallet seed and root that C7 builds on. Needed by other wallet implementations. |
-| [Data formats](data-formats.md) | Byte layouts and hash labels: notes, keys, addresses, records, publications, state openings, transcripts, scripts, packets, intents, caches and vaults. |
+| [Data formats](data-formats.md) | Byte layouts and hash labels: notes, keys, addresses, records, publications, state openings, transcripts, scripts, packets, intents, rows and chunks of the pool history, the pool state a wallet keeps, and vaults. |
 | [Security and privacy model](security-model.md) | What stays secret, what an observer can still learn, trust assumptions and recovery limits. |
 
 ## Glossary
@@ -48,3 +48,6 @@ start there if you only want to use the library.
 | Descriptor | Public receiving data `{domain, asset_id, owner, view_pub, d}`. An nzk v3 address encodes it. |
 | Family | `legacy`, `ecdsa` or `pq`. Selects an independent private wallet for the same wallet words. |
 | Journal | Encrypted, compare-and-swap record of the wallet's reservations and pending operations. |
+| Sealed chunk | 1024 consecutive transitions of the pool, buried under 150 blocks, in two parts named by their SHA-256: the state part every wallet keeps and the records part read once to find notes. |
+| Pool state | What a wallet keeps of the pool between sessions: the state parts and its own pages, named by an encrypted head. |
+| Birth block | A block the wallet words were made after; scans skip the records of older pool history. |

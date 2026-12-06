@@ -1,10 +1,15 @@
 import {
   C7WorkerClient,
+  C7_BIRTH_MARGIN,
+  C7_CHUNK_RECORDS_BYTES,
+  C7_CHUNK_STATE_BYTES,
   IndexedDbJournalStore,
   LEGACY_P2PKH,
   POOL_READ_RPC_METHODS,
   admitTransaction,
   assertPoolChain,
+  c7PoolDownloadEstimate,
+  c7WalletBirth,
   checkPoolCoin,
   confirmedPoolCoins,
   createWalletServiceRpc,
@@ -14,7 +19,7 @@ import {
   publishTransaction,
   recheckInputs,
   withdrawalScript
-} from "./chunks/chunk-HJR5JWN5.js";
+} from "./chunks/chunk-X3UZZTT4.js";
 import {
   ATOMIC_PER_XNA,
   MAX_ATOMIC,
@@ -30,11 +35,15 @@ import {
   poolVirtualSize,
   rpcAmountToSatoshis,
   validateC7Deployment
-} from "./chunks/chunk-CDKZ2CUX.js";
+} from "./chunks/chunk-NCSWD2VE.js";
+import "./chunks/chunk-4TPEORCC.js";
 export {
   ATOMIC_PER_XNA,
   C7WorkerClient as C6WorkerClient,
   C7WorkerClient,
+  C7_BIRTH_MARGIN,
+  C7_CHUNK_RECORDS_BYTES,
+  C7_CHUNK_STATE_BYTES,
   IndexedDbJournalStore,
   IndexedDbJournalStore as IndexedDbSponsorStore,
   LEGACY_P2PKH,
@@ -47,6 +56,8 @@ export {
   assertPoolChain,
   assertPoolFee,
   c7Intent,
+  c7PoolDownloadEstimate,
+  c7WalletBirth,
   checkPoolCoin,
   confirmedPoolCoins,
   createWalletServiceRpc,

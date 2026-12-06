@@ -20,7 +20,7 @@ for (const [output, format] of [['index.js', 'esm'], ['index.cjs', 'cjs']]) {
 
 // Browser entries share their common modules through dist/chunks, so an
 // application that imports two of them gets a single copy of that code.
-await build({ ...options, entryPoints: ['src/browser.js', 'src/client.js', 'src/worker.js'],
+await build({ ...options, entryPoints: ['src/browser.js', 'src/client.js', 'src/worker.js', 'src/c7-view-tag-worker.js'],
   outdir: 'dist', entryNames: '[name]', chunkNames: 'chunks/[name]-[hash]',
   platform: 'browser', format: 'esm', splitting: true });
 

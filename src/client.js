@@ -9,6 +9,7 @@ export { POOL_FORMS, WORK_WEIGHT_PER_POSEIDON_PERMUTATION, POOL_MIN_RELAY_FEE_PE
   poolRequiredFee, assertPoolFee } from './pool-fee.js';
 export { IndexedDbJournalStore } from './journal-store.js';
 export { C7WorkerClient } from './c7-worker-client.js';
+export { C7_BIRTH_MARGIN, c7WalletBirth, C7_CHUNK_STATE_BYTES, C7_CHUNK_RECORDS_BYTES, c7PoolDownloadEstimate } from './c7-birth.js';
 
 // Deprecated names, kept for one release: they are the same objects as their C7 names.
 export { IndexedDbJournalStore as IndexedDbSponsorStore } from './journal-store.js';

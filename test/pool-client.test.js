@@ -41,7 +41,7 @@ test('exact amounts: RPC values, user input and formatting', () => {
 });
 
 test('read-only RPC allowlist and chain check', async () => {
-  for (const method of ['getblockchaininfo', 'getblockhash', 'getblock', 'getrawtransaction', 'gettxout', 'getspentinfo', 'getprivacypoolupdates']) assert.equal(isPoolReadRpc(method), true);
+  for (const method of ['getblockchaininfo', 'getblockhash', 'getblock', 'getrawtransaction', 'gettxout', 'getspentinfo', 'getprivacypoolupdates', 'getprivacypoolchunks', 'getprivacypoolchunk']) assert.equal(isPoolReadRpc(method), true);
   for (const method of ['sendrawtransaction', 'dumpprivkey', 'signrawtransaction', 'testmempoolaccept']) assert.equal(isPoolReadRpc(method), false);
   await assertPoolChain(stubRpc({ getblockhash: GENESIS }).rpc, POOL);
   await assert.rejects(assertPoolChain(stubRpc({ getblockhash: '00'.repeat(32) }).rpc, POOL), /not on the network/);

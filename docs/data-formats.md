@@ -36,7 +36,7 @@ The wallet seed and root are in [NeuraiZK/v2](nzk-v2-derivation.md).
 | `NeuraiZKv3_ivk`, `NeuraiZKv3_esk`, `NeuraiZKv3_vtag`, `NeuraiZKv3_KDF` | BLAKE2b personalizations of C7 keys and records |
 | `NeuraiZKv3-gd` | Hash-to-ristretto255 domain of diversified bases |
 | `NeuraiZK/v3/instance` | Address instance tag |
-| `NeuraiZK/v3/scan-checkpoint`, `NeuraiZK/v3/storage`, `NeuraiZK/v3/fingerprint` | Local cache key and identifiers |
+| `NeuraiZK/v3/scan-checkpoint`, `NeuraiZK/v3/storage`, `NeuraiZK/v3/fingerprint` | Key of the pool head and the journal, and local identifiers |
 | `NeuraiPoolC7/domain`, `NeuraiPool/asset/XNA`, `NeuraiPoolCtx` | Pool domain, asset ID and circuit context |
 | `NIP045/dep\x01` | Deposit binding |
 | `NIP045/dat\x03` | Publication hash |
@@ -46,7 +46,7 @@ The wallet seed and root are in [NeuraiZK/v2](nzk-v2-derivation.md).
 | `NeuraiC6Intent/v1` | Intent identifier |
 | `NeuraiAuthLeaf`, `NeuraiAuthBranch`, `NeuraiAuthScript` | Contract MAST commitments |
 | `Neurai/privacy-pool/transport/v1` | `pool_id` of `getprivacypoolupdates` |
-| `Neurai/privacy/scan-checkpoint/v1` | Associated data of encrypted caches and the journal |
+| `Neurai/privacy/scan-checkpoint/v1` | Associated data of the pool head and the journal |
 | `Neurai/C7/journal-id/v1` | Storage namespace of a wallet |
 | `Neurai/NIP045/testnet-wallet/vault/v1` | Vault associated data |
 
@@ -132,6 +132,158 @@ record checks, in this order: length and version, `epk`, view tag,
 decryption, note instance and range, the diversifier index, `pk_d`, the
 re-derived `epk`, `cm`, then the owner and the nullifier
 (`C7Account.scan`; the failure reasons are those of the shared vectors).
+
+## Compact record (148 bytes)
+
+A compact row of the pool history carries each record without the bytes a
+wallet can do without (`c7CompactRecord`):
+
+| Range | Size | Field |
+| --- | --- | --- |
+| `[0, 1)` | 1 | View tag `vtag` |
+| `[1, 33)` | 32 | `epk` |
+| `[33, 148)` | 115 | Bytes `[65, 180)` of the ciphertext: `owner (32) \|\| pk_d (32) \|\| amount (8) \|\| rho (32) \|\| d (11)` |
+
+What is left out is the version byte, the ciphertext of the first 65 bytes
+of the note (`0x01 || domain || assetId`, the same in every note of a pool)
+and the 16-byte authentication tag. `C7Account.scan` takes either form. For
+a compact record it decrypts with the ChaCha20 key stream from block counter
+2, skipping one byte (byte 65 of a message that starts at counter 1),
+rebuilds the note with the pool's own domain and asset ID, and runs the same
+checks as for a whole record, except the version and the tag.
+
+Those checks accept one sequence of 148 bytes for a commitment and an
+address: `cm` covers the note, `pk_d` covers the diversifier, the re-derived
+`epk` covers the ephemeral key, and the view tag follows from both. The
+shared vectors (`test/fixtures/c7-compact-rows.json`, from the node's
+`src/test/data/privacy_pool_rows.json`) give, for every record of the C7
+vectors, what each scanner must find in its compact form. Every negative
+record is still refused; four of them for another reason, because the tag
+or the note's instance bytes are no longer read.
+
+## Compact row of the pool history
+
+`getprivacypoolupdates` with `{"format": "compact"}` returns one row per
+transition, in the layout `c7-compact-v2` (`decodeC7CompactRow` in
+`src/c7-pool-format.js`):
+
+| Field | Size | Content |
+| --- | --- | --- |
+| Form | 1 | 0 `D0`, 1 `D1`, 2 `T1`, 3 `T2`, 4 `T3`, 5 `W_partial_no_change`, 6 `W_partial_change`, 7 `W_full_no_change`, 8 `J2` |
+| Root index | 4 | Little-endian index of the historical root; absent in deposits |
+| Nullifiers | 32 each | None in deposits, two in `J2`, otherwise one |
+| Commitments | 32 each | One per created note: none to three |
+| Note root | 32 | Root of the note tree after the transition; only when it creates notes |
+| Records | 148 each | One compact record per commitment |
+
+A row takes 213 bytes for a deposit, 249 for `T1` and `W_partial_change`,
+429 for `T2`, 609 for `T3`, 281 for `J2` and 37 for a withdrawal without
+change. The note root is the first value of the opening that the transition
+creates, and becomes the next leaf of the tree of historical roots.
+
+Nodes from before 2026-12 serve the layout `c7-compact-v1`: the same row
+without the note root. The scanner reads such rows and computes the root.
+
+## Chunk of the pool history
+
+A chunk holds 1024 consecutive transitions: chunk `i` holds the transitions
+`1024 i + 1` to `1024 (i + 1)`. The node seals it when the last of them has
+150 confirmations, lists it with `getprivacypoolchunks` and returns each of
+its two parts with `getprivacypoolchunk` (`decodeC7StatePart` and
+`decodeC7RecordsPart` in `src/c7-pool-format.js`). All integers are
+little-endian. Pool ids and txids are written as serialized, the reverse of
+their hex form.
+
+The state part, which every wallet keeps:
+
+| Field | Size | Content |
+| --- | --- | --- |
+| Magic | 4 | `NPS2` |
+| Layout | 1 + n | Length and ASCII name of the row layout, `c7-compact-v2` |
+| Pool id | 32 | The node's transport id of the pool |
+| Index | 4 | Index of the chunk |
+| Previous | 32 | SHA-256 of the state part of the chunk before; zeros in chunk 0 |
+| Opening | 145 | State of the pool before the first transition of the chunk |
+| Rows | 4 | Number of rows, 1024 |
+
+and then, for each transition, its row without the records: form, root
+index, nullifiers, commitments and note root. The form fixes the length.
+
+The records part, which a wallet reads once to find its notes:
+
+| Field | Size | Content |
+| --- | --- | --- |
+| Magic | 4 | `NPR2` |
+| Pool id | 32 | As in the state part |
+| Index | 4 | Index of the chunk |
+| State | 32 | SHA-256 of the state part of the same chunk |
+| Rows | 4 | Number of rows, 1024 |
+
+and then, for each transition:
+
+| Field | Size | Content |
+| --- | --- | --- |
+| Height | 4 | Height of the block that confirmed the transition |
+| Txid | 32 | Transaction id |
+| Count | 1 | Number of records: the notes the row created |
+| Records | 148 each | The compact records of the row, in its order |
+
+The name of a part is one SHA-256 of its bytes, written as `sha256sum`
+prints it; it is the name of the file that holds the part, `<hash>.bin`.
+With the usual mix of forms a state part takes about 123 kB and a records
+part about 280 kB. The state part does not depend on where the transitions
+were confirmed: the same transitions at other heights give the same state
+part and another records part. The shared vectors hold three chunks of
+four rows that follow each other, with both parts of each
+(`test/fixtures/c7-pool-chunks.json`, a copy of the node's
+`src/test/data/privacy_pool_chunks.json`).
+
+A descriptor of `getprivacypoolchunks` is `{index, state, records,
+first_height, last_height, last_block}`: the names of both parts, the
+heights of the blocks that confirmed the first and the last transition, and
+the hash of the last of those blocks.
+
+## Pages a wallet keeps
+
+Besides the state parts, a wallet keeps pages of its own (see
+[kept state](chain-scanning.md#kept-state)). Each is named by the SHA-256 of
+its bytes. Integers are little-endian, pool ids and txids are serialized,
+block hashes are written as the RPC prints them, and all four are read by
+`src/c7-pool-format.js` and `src/c7-pool-indexed.js`.
+
+A **frontier** is what an append-only tree of height 32 needs to append and
+to give its root: the leaf count (4 bytes) and, for each set bit L of that
+count from the lowest up, the root of the complete subtree of 2^L leaves
+that ends there (32 bytes each).
+
+The **chunk index** (`NPX1`): magic, pool id (32), rows per chunk (4) and
+number of chunks (4), then 125 bytes per chunk:
+
+| Field | Size | Content |
+| --- | --- | --- |
+| State | 32 | Name of the state part |
+| Records | 32 | Name of the records part; zeros in a chunk the wallet sealed itself |
+| First height, last height | 4 + 4 | As in the descriptor |
+| Last block | 32 | As in the descriptor |
+| Counts | 4 × 5 + 1 | Notes, nullifiers, commitments seen, historical roots and transitions before the chunk, and the mode |
+
+The **subtree roots** (`NPK1`): magic, then for the note tree and for the
+tree of historical roots a count (4) and that many roots (32 each) of its
+complete subtrees of 1024 leaves, in order.
+
+A **tail piece** (`NPT1`): magic, pool id (32), the number of transitions
+before the piece (4) and its number of rows (4); then per row its height
+(4), the hash of its block (32, zeros when the node did not give it), its
+txid (32) and its row without records; then the frontiers of the note tree
+and of the tree of historical roots after the last row, the counts of
+nullifiers and of commitments seen (4 each) and the mode (1).
+
+A **level page** of an indexed tree (`NIL1`): magic, the tree (1: 0 for the
+nullifiers, 1 for the commitments seen), its leaf count (4) and the index
+`j` of the page (4); then, for each level from 3 to 17, the nodes of that
+level under node `j` of level 17 (32 bytes each). A page covers 2^17
+leaves. The levels below 3 are hashed again from the values, and the levels
+above 17 from the pages.
 
 ## Publication (4096 bytes)
 
@@ -357,9 +509,9 @@ the withdrawal output or `null`; `funding` is the `"txid:vout"` of a
 deposit's funding input or `null`. The intent also returns the pool
 commitment and the nullifiers.
 
-## Encrypted caches and journal
+## Encrypted pool head and journal
 
-All three are sealed with `C7WalletIdentity.sealCheckpoint`:
+Both are sealed with `C7WalletIdentity.sealCheckpoint`:
 
 ```json
 { "version": 1, "nonce": "<12 bytes hex>", "ciphertext": "<hex>" }
@@ -373,12 +525,33 @@ key))` (`checkpointStoreId()`) namespaces the storage keys:
 | Record | Storage key | Plaintext type | Limit |
 | --- | --- | --- | --- |
 | Operation journal | `storeId:genesis:commitment` (genesis in internal order) | `neurai-c6-private-journal-v1` | 256 operations, 4 MB of JSON |
-| Scan prefix | `c6-scan-prefix-v1:` + hex(SHA256(`storeId:genesis:commitment`)) (RPC order) | `neurai-c6-scan-prefix-v1` | 2048 transactions, 2 MiB |
-| Scan snapshot | `c6-scan-state-v2:` + hex(SHA256(`storeId:scope`)), scope = hex(SHA256(deployment JSON)) | `neurai-c6-scan-state-v2` | 3 MiB |
+| Pool head | `c7-pool-head-v1:` + hex(SHA256(`storeId:scope`)), scope = hex(SHA256(deployment JSON)) | `neurai-c7-pool-head-v1` | 32 MiB |
 
-The names keep the `c6` of the release that introduced them so that saved
-data stays readable. The journal backup is
+The journal keeps the `c6` of the release that introduced it so that saved
+data stays readable. It also holds the wallet's birth block, `{height,
+hash}`, when the application made the words. The journal backup is
 `{ "type": "neurai-c6-private-journal-v1", "genesis", "commitment", "cipher" }`.
+
+The pool head is JSON with the members `version` (1), `pool`, `scope`,
+`size` (rows per chunk), `index` and `caps` (names of the chunk index and of
+the subtree roots), `capsCounts`, `sealed` (chunks, counts, frontiers and
+last transition at the end of the last sealed chunk), `pieces` (names and
+row counts of the tail pieces), `end` (counts, frontiers, state, block and
+last publications at the end of the tail), `bound` (the state opening,
+script and reserve read from the last transaction), `detection` (ranges of
+chunks tested and the status of the search), `notes` (the wallet's notes),
+`levels` (names of the level pages of the indexed trees) and `garbage`
+(pages to remove). It names every other entry of the pool state, which is
+kept unencrypted:
+
+| Entry | Storage key | Content |
+| --- | --- | --- |
+| State part | `c7-pool-state-v1:` + its SHA-256 | Base64 of a state part; shared by every account of the device |
+| Page | `c7-pool-page-v1:` + account + `:` + its SHA-256, account as in the head's key | Base64 of a chunk index, subtree roots, tail piece or level page |
+
+Versions before 0.5.0 kept two scan caches instead, `c6-scan-prefix-v1:…`
+and `c6-scan-state-v2:…`. The first scan that keeps a pool state removes
+them when the store can remove.
 
 ## Encrypted vault
 

@@ -1,18 +1,20 @@
-import {poseidonBytes} from './poseidon.js';
 /* C7 XNA TEST proving worker. Secrets and recovered paths never leave this scope.
- * Public relocation runs here. The host stores only an encrypted CAS journal
- * and signs transparent funding inputs locally with SIGHASH_ALL.
+ * Public relocation runs here. The host stores only an encrypted CAS journal,
+ * the encrypted head of the pool state and its public parts, and signs
+ * transparent funding inputs locally with SIGHASH_ALL.
  */
 import { C7WalletIdentity, describeReceiving } from './c7-wallet.js';
 import { C7_PROFILE, c7PoolDomain, c7XnaAssetId, decodeC7Address, encodeC7Address, isC7Descriptor } from './c7.js';
 import { C7PrivateJournal } from './c7-private-journal.js';
 import { buildC7Transaction,c7Outpoint,readC7Packet } from './c7-transaction.js';
+import { C7PoolState } from './c7-pool-state.js';
 import { readC7RawTransaction } from './c7-raw-transaction.js';
 import { validateC7Deployment, c7Intent } from './c7-deployment.js';
 import { rpcAmountToSatoshis } from './amounts.js';
 import { assertPoolFee } from './pool-fee.js';
 import { createC7JoinWallet } from './c7-join.js';
-import { scanC7Pool } from './c7-scan.js';
+import { scanC7Pool, c7PoolChunkFiles } from './c7-scan.js';
+import { createC7ViewTagPool } from './c7-view-tags.js';
 import { createC7OperationWallet, c7ProofBytes } from './c7-operations.js';
 import { loadVerifiedArtifact, MAX_ARTIFACT_BYTES } from './artifacts.js';
 const hex = b => Array.from(b, v => v.toString(16).padStart(2, '0')).join('');
@@ -20,7 +22,9 @@ function unhex(value, length) {
   if (typeof value !== 'string' || !/^(?:[0-9a-f]{2})+$/.test(value) || (length !== undefined && value.length !== length * 2)) throw Error('C7 worker: canonical hex required');
   return Uint8Array.from(value.match(/../g), v => parseInt(v, 16));
 }
-const READ_RPC = new Set(['getblockchaininfo', 'getblockhash', 'getblockcount', 'getbestblockhash', 'getblock', 'getrawtransaction','gettxout','getspentinfo','getprivacypoolupdates']);
+const READ_RPC = new Set(['getblockchaininfo', 'getblockhash', 'getblockcount', 'getbestblockhash', 'getblock', 'getrawtransaction','gettxout','getspentinfo','getprivacypoolupdates','getprivacypoolchunks','getprivacypoolchunk']);
+// The scans made for a payment search no older pool history for notes.
+const PAYING = Object.freeze({ detectionBudgetMs: 0 });
 const money = value => {
   if (typeof value !== 'string' || !/^(0|[1-9][0-9]*)$/.test(value)) throw Error('C7 worker: exact atomic amount required');
   return BigInt(value);
@@ -32,7 +36,9 @@ const money = value => {
  */
 export function startC7PoolWorker({scope=globalThis, snarkjs, manifest, deployment, domain, assetId,
   network='testnet', expectedGenesis, expectedCommitment, artifacts, fetchArtifact,
-  artifactBaseUrl, reservations, maxArtifactBytes=MAX_ARTIFACT_BYTES, singleThread=true, buildTransactions=false, durableJournal=false}={}) {
+  artifactBaseUrl, fetchChunk, chunkBaseUrl, reservations, maxArtifactBytes=MAX_ARTIFACT_BYTES, singleThread=true, buildTransactions=false, durableJournal=false,
+  viewTagThreads=0, spawnViewTagWorker}={}) {
+  if(!Number.isSafeInteger(viewTagThreads)||viewTagThreads<0||viewTagThreads>64||(viewTagThreads>1&&typeof spawnViewTagWorker!=='function'))throw Error('C7 worker: view tag threads');
   // The RPC genesis uses display order; wire packet pins use internal order.
   const pinned=validateC7Deployment(structuredClone(deployment));
   manifest=structuredClone(manifest); artifacts=structuredClone(artifacts);
@@ -59,8 +65,26 @@ export function startC7PoolWorker({scope=globalThis, snarkjs, manifest, deployme
   const joinWallet=createC7JoinWallet({expectedGenesis,expectedCommitment,kind});
   const wallet=createC7OperationWallet({expectedGenesis,expectedCommitment,kind});
   const pool={network,domain,assetId},fetcher=fetchArtifact??(path=>fetch(new URL(path,artifactBaseUrl)));
-  let journal=null,scanIssued=null;
+  // Sealed chunks of the pool history are checked against the hashes the node lists, so any server can hold them.
+  const chunkSource=fetchChunk||chunkBaseUrl?c7PoolChunkFiles({fetchChunk,baseUrl:chunkBaseUrl}):undefined;
+  // The public state of the pool lives as long as the worker: a scan reads only what happened since the one before,
+  // and each transaction applies only what was confirmed since. With the durable journal it is also kept in the
+  // host's store, between sessions.
+  const poolState=new C7PoolState();
+  let journal=null,birthHeight=null;
   let identity=null,scan=null,busy=false,stopped=false,epoch=0,rpcId=0,controller=null;
+  // Threads that match view tags while older pool history is searched for this wallet's notes: two or more of them,
+  // started by the host's spawnViewTagWorker (singleThread keeps snarkjs on this thread; these are asked for
+  // explicitly). They hold the incoming view key of the identity, and go with it.
+  let viewTags=null;
+  function viewTagPool(){
+    if(viewTags||viewTagThreads<2||!identity)return viewTags;
+    const workers=[];
+    try{for(let i=0;i<viewTagThreads;i++)workers.push(spawnViewTagWorker());viewTags=createC7ViewTagPool({viewKey:identity.incomingViewKey(),workers});}
+    catch{for(const w of workers)try{w.terminate();}catch{}viewTags=null;}
+    return viewTags;
+  }
+  function closeViewTags(){viewTags?.close();viewTags=null;}
   const calls=new Map(),post=m=>{if(!stopped)scope.postMessage(m);};
   function live(token){if(stopped||token!==epoch||controller?.signal.aborted)throw Error('C7 worker: cancelled/locked');}
   function rpc(method,params=[],token=epoch){
@@ -75,7 +99,7 @@ export function startC7PoolWorker({scope=globalThis, snarkjs, manifest, deployme
     if(!identity||!durableJournal)throw Error('C7 durable identity required');
     const next=new C7PrivateJournal({identity,genesis:expectedGenesis,commitment:expectedCommitment,packetOptions:{kind,manifest},
       read:key=>storage('journal-read',key,{},token),compareAndSwap:(key,expected,replacement)=>storage('journal-write',key,{expected,replacement},token),assertLive:()=>live(token)});
-    await next.open({create:!!data.create,backup:data.backup?.cipher});live(token);journal=next;
+    await next.open({create:!!data.create,backup:data.backup?.cipher,birth:data.birth??null});live(token);journal=next;
     if(journal.value.issued>1)identity.setIssued(journal.value.issued);
     reservations=journal.reservations();journalSummary();
   }
@@ -89,48 +113,56 @@ export function startC7PoolWorker({scope=globalThis, snarkjs, manifest, deployme
       return decodeC7Address(encodeC7Address(value,network),pool);
     }catch(e){throw Error(`Recipient is not a C7 private address of this pool (${e?.reason??e?.message??e})`);}
   }
-  function cancel(){epoch++;controller?.abort();identity?.lock();identity=null;scan=null;journal=null;for(const c of calls.values())c.reject(Error('C7 worker: cancelled/locked'));calls.clear();}
-  async function unchangedScan(token){
-    if(!scan||scanIssued!==(identity.issued??null))return null;
-    // The most recent publication must already have matured under the snapshot.
-    // Otherwise another block can change spendability without spending the state.
-    if(scan.records.some(r=>scan.tip.height-r.height+1<2))return null;
-    const info=await rpc('getblockchaininfo',[],token);
-    if(info?.zk_portable_tree?.active_for_next_block!==true)return null;
-    const height=await rpc('getblockcount',[],token);
-    if(!Number.isSafeInteger(height)||height<scan.tip.height)return null;
-    if(await rpc('getblockhash',[scan.tip.height],token)!==scan.tip.hash)return null;
-    const hash=await rpc('getblockhash',[height],token);
-    if(typeof hash!=='string'||!/^[0-9a-f]{64}$/.test(hash))return null;
-    for(const point of [scan.statePoint,scan.reservePoint].filter(Boolean)){
-      const [txid,index]=point.split(':');const coin=await rpc('gettxout',[txid,Number(index),false],token);
-      const expected=point===scan.statePoint?pinned.anchor.script.slice(0,-66)+hex(poseidonBytes(unhex(scan.opening)))+'75':scan.reserveScript;
-      if(!coin||coin.confirmations<1||coin.scriptPubKey?.hex!==expected)return null;
-      if(point===scan.reservePoint&&String(rpcAmountToSatoshis(coin.value))!==scan.reserveAtomic)return null;
-    }
-    if(await rpc('getblockhash',[height],token)!==hash)return null;
-    live(token);return {...scan,tip:{height,hash}};
-  }
-  async function refresh(token){
-    if(durableJournal&&journal){await journal.reload();reservations=journal.reservations();}
-    post({type:'stage',message:`Reading confirmed ${generation} pool history`});
-    let reused=null;try{reused=await unchangedScan(token);}catch{live(token);/* A failed cache check falls back to complete validation. */}
-    const recovered=reused??await scanC7Pool({rpc:(m,p)=>rpc(m,p,token),deployment:pinned,identity,reserved:reservations,
-      checkpointStore:durableJournal?{read:key=>storage('journal-read',key,{},token),compareAndSwap:(key,expected,replacement)=>storage('journal-write',key,{expected,replacement},token)}:undefined,
-      signal:controller.signal,onProgress:p=>{live(token);post({type:'stage',message:p.phase==='checkpoint'?`Resumed saved ${generation} state through block ${p.height}; checking snapshot ${p.target}`:p.phase==='resuming'?`Replaying saved pool operations through block ${p.height}`:p.phase==='recovering'?'Recovering private notes on this device':p.phase==='verifying'?'Checking the scanned chain':p.phase==='complete'?`${generation} synchronized through block ${p.height}`:p.strategy==='spent-index'||p.strategy==='pool-history'?`Checking pool operation at block ${p.height} (chain snapshot ${p.target})`:`Reading ${generation} block ${p.height} / ${p.target}`});}});
-    live(token);scan=recovered;scanIssued=identity.issued??null;
-    post({type:'stage',message:'Updating encrypted operation history'});
-    if(durableJournal&&journal){await journal.reconcile(scan);reservations=journal.reservations();const reserved=new Set(reservations.map(r=>r.cm));for(const n of scan.notes){n.reserved=reserved.has(hex(n.cm));n.spendable=!n.reserved&&!!n.root;}scan.spendableAtomic=String(scan.notes.filter(n=>n.spendable).reduce((v,n)=>v+BigInt(n.amountAtomic),0n));journalSummary();}
+  function cancel(){epoch++;controller?.abort();closeViewTags();identity?.lock();identity=null;scan=null;journal=null;for(const c of calls.values())c.reject(Error('C7 worker: cancelled/locked'));calls.clear();}
+  // What a scan says, for the host: balances and states, never records, plaintext notes, paths or nullifiers.
+  function postScan(result){
     const heldCms=new Set(reservations.map(r=>r.cm)),heldNfs=new Set(reservations.map(r=>r.nf));
-    for(const n of scan.notes){n.reserved=heldCms.has(hex(n.cm))||heldNfs.has(hex(n.nf));n.spendable=!n.reserved&&!!n.root;}
-    scan.spendableAtomic=String(scan.notes.filter(n=>n.spendable).reduce((v,n)=>v+BigInt(n.amountAtomic),0n));
+    // A note is offered for payment only when the spends of the pool are verified.
+    for(const n of result.notes){n.reserved=heldCms.has(hex(n.cm))||heldNfs.has(hex(n.nf));n.spendable=!n.reserved&&!!n.root&&result.status.readyToPay;}
     // Read-only recovery is possible without the pending-operation journal.
     // Never offer spendable notes until reservations can be reconciled safely.
-    if(durableJournal&&!journal){for(const n of scan.notes){n.reserved=true;n.spendable=false;}scan.spendableAtomic='0';}
-    // Do not send records, plaintext notes, paths or nullifiers with balances.
-    post({type:'scan',result:{historyReady:!durableJournal||!!journal,tip:scan.tip,statePoint:scan.statePoint,reserveAtomic:scan.reserveAtomic,balanceAtomic:scan.balanceAtomic,spendableAtomic:scan.spendableAtomic,
-      notes:scan.notes.map(n=>({cm:hex(n.cm),amountAtomic:n.amountAtomic,spendable:n.spendable,reserved:n.reserved}))},addresses:receiving()});
+    if(durableJournal&&!journal)for(const n of result.notes){n.reserved=true;n.spendable=false;}
+    result.spendableAtomic=String(result.notes.filter(n=>n.spendable).reduce((v,n)=>v+BigInt(n.amountAtomic),0n));
+    post({type:'scan',result:{historyReady:!durableJournal||!!journal,status:{...result.status},tip:result.tip,statePoint:result.statePoint,reserveAtomic:result.reserveAtomic,
+      balanceAtomic:result.balanceAtomic,spendableAtomic:result.spendableAtomic,notes:result.notes.map(n=>({cm:hex(n.cm),amountAtomic:n.amountAtomic,spendable:n.spendable,reserved:n.reserved}))},
+      addresses:describeReceiving(identity,result)});
   }
+  const stageText=p=>p.phase==='state'?`Reading the sealed ${generation} pool history: part ${p.chunk} of ${p.chunks}`
+    :p.phase==='rows'?(p.strategy==='blocks'?`Reading ${generation} block ${p.height} / ${p.target}`:`Checking pool operation at block ${p.height} (chain snapshot ${p.target})`)
+    :p.phase==='reorganized'?'The chain changed: reading the pool again from the last common block'
+    :p.phase==='sealed'?`Sealing ${generation} pool history part ${p.chunk}`
+    :p.phase==='detecting'?`Looking for this wallet's notes in older pool history: part ${p.chunk} of ${p.chunks}`
+    :p.phase==='verifying'?'Checking the scanned chain'
+    :p.phase==='spends'?'Verifying the spends of the pool'
+    :p.phase==='complete'?`${generation} synchronized through block ${p.height}`:`Reading confirmed ${generation} pool history`;
+  /** A scan. `detectionBudgetMs` bounds the time spent looking for this wallet's notes in older pool history: the
+   * result says whether that search is complete, and the next scan goes on from where this one stopped. */
+  async function refresh(token,{detectionBudgetMs=Infinity}={}){
+    if(durableJournal&&journal){await journal.reload();reservations=journal.reservations();}
+    post({type:'stage',message:`Reading confirmed ${generation} pool history`});
+    const recovered=await scanC7Pool({rpc:(m,p)=>rpc(m,p,token),deployment:pinned,identity,reserved:reservations,chunkSource,pool:poolState,birthHeight:await birthOf(token),viewTags:viewTagPool(),detectionBudgetMs,
+      checkpointStore:durableJournal?{read:key=>storage('journal-read',key,{},token),compareAndSwap:(key,expected,replacement)=>storage('journal-write',key,{expected,replacement},token),
+        // The host answers null when its store keeps every entry.
+        remove:async key=>{const removed=await storage('journal-remove',key,{},token);if(removed!==true&&removed!==null)throw Error('C7 host store removal');return removed===true;}}:undefined,
+      signal:controller.signal,
+      // The balance as read, before the spends of the pool are verified: the host shows it while they are.
+      onState:result=>{live(token);postScan(result);},
+      onProgress:p=>{live(token);post({type:'stage',message:stageText(p),progress:structuredClone(p)});}});
+    live(token);scan=recovered;
+    post({type:'stage',message:'Updating encrypted operation history'});
+    if(durableJournal&&journal){await journal.reconcile(scan);reservations=journal.reservations();journalSummary();}
+    postScan(scan);
+  }
+  /** The height before which no note of this wallet can be: the birth block of the history while it is still in the
+   * chain, else the one given with the words, else none (every chunk is searched). */
+  async function birthOf(token){
+    const birth=durableJournal?journal?.birth:null;
+    if(!birth)return birthHeight;
+    let hash=null;try{hash=await rpc('getblockhash',[birth.height],token);}catch{live(token);}
+    return hash===birth.hash?birth.height:null;
+  }
+  /** The paths of notes to spend, under the root they are spendable under. */
+  async function withPaths(notes,token){for(const n of notes){await scan.notePath(n);live(token);}return notes;}
   async function load(path,token){
     const result=await loadVerifiedArtifact({path,artifacts,fetchArtifact:fetcher,maxBytes:maxArtifactBytes,
       onProgress:percent=>{live(token);post({type:'stage',message:`Loading ${path} · ${percent}%`});}});
@@ -138,12 +170,15 @@ export function startC7PoolWorker({scope=globalThis, snarkjs, manifest, deployme
   }
   async function prepare(data,token){
     if(!identity)throw Error('C7 worker: unlock first');if(durableJournal&&!journal)throw Error('C7 operation history required before preparing; restore or explicitly create it');if(!snarkjs)throw Error('C7 worker: snarkjs required');
-    await refresh(token);
+    // A payment does not wait for older pool history to be searched for notes: the notes found so far can be spent
+    // once the spends of the pool are verified. Scans requested by the host go on with that search.
+    await refresh(token,PAYING);
     const options={manifest,fee:data.fee};let plan;
     if(data.action==='join'){
       if(!Array.isArray(data.notes)||data.notes.length!==2||data.notes[0]===data.notes[1])throw Error("Two distinct notes required");
       const consumed=data.notes.map(cm=>scan.notes.find(n=>hex(n.cm)===cm&&n.spendable));
       if(consumed.some(n=>!n)||hex(consumed[0].root)!==hex(consumed[1].root))throw Error("Two mature owned notes under one root required");
+      await withPaths(consumed,token);
       plan=identity.prepareC7Join(joinWallet,{...options,consumed});plan.operation="J2";
     }else
     if(data.action==='deposit') {
@@ -152,6 +187,7 @@ export function startC7PoolWorker({scope=globalThis, snarkjs, manifest, deployme
     }else{
       const consumed=scan.notes.find(n=>hex(n.cm)===data.note&&n.spendable);
       if(!consumed)throw Error('C7 worker: selected note is unavailable, immature or reserved');
+      await withPaths([consumed],token);
       if(data.action==='withdraw')plan=identity.prepareC7Withdrawal(wallet,{...options,consumed,amountAtomic:data.amountAtomic,payoutScript:unhex(data.payoutScript)});
       else if(data.action==='transfer') {
         if(!Array.isArray(data.recipients)||data.recipients.length<1||data.recipients.length>3)throw Error('C7 worker: one to three recipients required');
@@ -180,8 +216,8 @@ export function startC7PoolWorker({scope=globalThis, snarkjs, manifest, deployme
     if(buildTransactions){
       // Proof generation may take minutes. Rescan without exposing the packet
       // and relocate against the current confirmed state before persisting it.
-      await refresh(token);
-      result.transaction=buildC7Transaction({packet:result.packet,scan,manifest,deployment:pinned,funding:await fundingCoin(data.fundingPoint,result.packet,token)});
+      await refresh(token,PAYING);
+      result.transaction=await buildC7Transaction({packet:result.packet,scan,manifest,deployment:pinned,funding:await fundingCoin(data.fundingPoint,result.packet,token)});live(token);
     }
     if(durableJournal){await journal.prepared(operationId,result);journalSummary();}else reservations.push(...plan.resources);
     post({type:'prepared',result:{...result,operationId,...(!durableJournal?{resources:structuredClone(plan.resources)}:{}),requiresDurableJournal:true}});
@@ -196,11 +232,11 @@ export function startC7PoolWorker({scope=globalThis, snarkjs, manifest, deployme
     return {point:chosen,valueAtomic:String(rpcAmountToSatoshis(coin.value)),script:coin.scriptPubKey.hex};
   }
   async function rebuild(id,token){
-    if(!journal)throw Error('C7 journal must be open');await refresh(token);
+    if(!journal)throw Error('C7 journal must be open');await refresh(token,PAYING);
     const op=journal.operation(id),packet=unhex(op.packet),p=readC7Packet(packet,{manifest}),form=artifacts.forms[p.operation];
     const vk=JSON.parse(new TextDecoder().decode(await load(form.vk,token)));
     if(JSON.stringify(op.publicSignals)!==JSON.stringify(p.publics.map(b=>String(BigInt('0x'+hex(b)))))||!await snarkjs.groth16.verify(vk,op.publicSignals,op.proof)||hex(c7ProofBytes(op.proof))!==hex(p.proof))throw Error('C7 stored proof mismatch');
-    live(token);const transaction=buildC7Transaction({packet,scan,manifest,deployment:pinned,funding:await fundingCoin(op.funding,packet,token)});
+    live(token);const transaction=await buildC7Transaction({packet,scan,manifest,deployment:pinned,funding:await fundingCoin(op.funding,packet,token)});live(token);
     await journal.edit(v=>{const o=v.operations.find(o=>o.id===id);o.transaction=transaction;delete o.signed;});live(token);
     journalSummary();post({type:'prepared',result:{operationId:id,packet,packetId:op.packetId,transaction,requiresDurableJournal:true}});
   }
@@ -234,7 +270,11 @@ export function startC7PoolWorker({scope=globalThis, snarkjs, manifest, deployme
       if(singleThread){Object.defineProperty(scope.navigator??{},'hardwareConcurrency',{value:1,configurable:true});scope.Worker=undefined;}
       if(data.type==='create'||data.type==='restore')throw Error('C7 worker: the private wallet is derived from the wallet words');
       if(data.type==='derive') {
-        identity?.lock();identity=null;scan=null;journal=null;
+        closeViewTags();identity?.lock();identity=null;scan=null;journal=null;
+        // The height the wallet words were made at, when the application knows it: older pool history is not
+        // searched for this wallet's notes.
+        if(data.birthHeight!==undefined&&data.birthHeight!==null&&!(Number.isSafeInteger(data.birthHeight)&&data.birthHeight>=0))throw Error('C7 worker: birth height');
+        birthHeight=data.birthHeight??null;
         const next=await C7WalletIdentity.fromMnemonic({...pool,mnemonic:data.mnemonic,passphrase:data.passphrase??'',family:data.family,
           zkPassphrase:data.zkPassphrase??'',account:data.account,gap:data.gap,issued:data.issued});
         try{live(token);}catch(e){next.lock();throw e;}identity=next;
@@ -245,7 +285,19 @@ export function startC7PoolWorker({scope=globalThis, snarkjs, manifest, deployme
       else if(data.type==='record-signed'){await recordSigned(data,token);}
       else if(data.type==='record-broadcast'){if(!journal)throw Error('C7 journal required');await journal.edit(v=>{const o=v.operations.find(o=>o.id===data.id);if(!o?.signed||o.outcome)throw Error('C7 signed operation required');o.attempts.push({txid:o.signed.txid,raw:o.signed.raw});});journalSummary();}
       else if(data.type==='release-draft'){if(!journal)throw Error('C7 journal required');await journal.releaseDraft(data.id);journalSummary();}
-      else if(data.type==='scan') {if(!identity)throw Error('C7 worker: unlock first');await refresh(token);}
+      else if(data.type==='scan') {
+        if(!identity)throw Error('C7 worker: unlock first');
+        const budget=data.detectionBudgetMs??Infinity;
+        if(budget!==Infinity&&!(Number.isFinite(budget)&&budget>=0))throw Error('C7 worker: detection budget');
+        await refresh(token,{detectionBudgetMs:budget});
+      }
+      else if(data.type==='forget-birth') {
+        // «Search from the start»: from the next scan on, the notes of this wallet are looked for in the whole pool
+        // history, the chunks before the birth block included.
+        if(!identity)throw Error('C7 worker: unlock first');
+        birthHeight=null;
+        if(durableJournal&&journal?.birth){await journal.forgetBirth();live(token);}
+      }
       else if(data.type==='prepare')await prepare(data,token);
       else if(data.type==='new-address') {
         if(!identity)throw Error('C7 worker: unlock first');

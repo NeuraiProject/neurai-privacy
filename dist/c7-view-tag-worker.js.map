@@ -1,0 +1,7 @@
+{
+  "version": 3,
+  "sources": ["../src/c7-view-tag-worker.js"],
+  "sourcesContent": ["/* Entry of a worker that matches view tags for the C7 scanner: see createC7ViewTagPool. */\nimport { serveC7ViewTags } from './c7-view-tags.js';\nserveC7ViewTags(self);\n"],
+  "mappings": ";;;;;;AAEA,gBAAgB,IAAI;",
+  "names": []
+}

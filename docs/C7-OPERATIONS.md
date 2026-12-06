@@ -84,20 +84,20 @@ binding, and the withdrawal quantum. The byte layout is in
 ## Public relocation
 
 ```js
-const tx = buildC7Transaction({ packet, scan, manifest, deployment, funding });
+const tx = await buildC7Transaction({ packet, scan, manifest, deployment, funding });
 ```
 
 `buildC7Transaction` turns an immutable packet into a transaction against
 the scanned state. `scan` needs only the public fields of a `scanC7Pool`
-result (`events`, `opening`, `statePoint`, `reserveAtomic`, `reservePoint`,
-`reserveScript`); `funding` (`{point, valueAtomic, script}`) is required for
-deposits. It:
+result (`pool`, `opening`, `sequence`, `statePoint`, `reserveAtomic`,
+`reservePoint`, `reserveScript`); `funding` (`{point, valueAtomic, script}`)
+is required for deposits. It:
 
 - validates the deployment and decodes the packet with the C7 manifest;
 - checks the instance pins (network, pool, commitment, context), the fee
   level and the verification key's hash;
-- replays every confirmed transcript of `scan.events` from the empty birth
-  and requires the resulting opening to be `scan.opening`;
+- takes the four public trees of the pool at the scanned state from
+  `scan.pool` and requires their opening to be `scan.opening`;
 - checks the reserve, its outpoint and its script, the funding coin's
   outpoint, value and script type, and that the spent root is a historical
   root;
@@ -106,8 +106,9 @@ deposits. It:
   outputs and the witnesses, and checks the leaf against the commitment
   (MAST pin).
 
-The result has `raw`, `txid`, `packetId`, `form`, `feeAtomic`,
-`amountAtomic`, `reserveAtomic`, `inputPoints`, `funding` (deposits:
+The result has `raw`, `txid`, `packetId`, `poolSequence` (the transition
+the transaction follows), `form`, `feeAtomic`, `amountAtomic`,
+`reserveAtomic`, `inputPoints`, `funding` (deposits:
 `{index, point, valueAtomic, script}`), `intent` (`c7Intent`) and
 `transcript`. It **does not verify the Groth16 proof** and does not
 establish that the RPC was honest. Use the worker's verified packet, then a
@@ -117,15 +118,68 @@ fully validating native node for admission.
 `operationId` does not depend on the state the packet was relocated to, so a
 rebuilt transaction keeps the intent of the original.
 
+### Public trees
+
+The transcript of a transaction holds its paths in the four public trees:
+notes, historical roots, nullifiers and commitments. The opening those
+trees give must be the one of the scanned state. That one comparison binds
+every value the scan read: the opening commits to the four trees, and so to
+each commitment and nullifier in its place. The new transition is applied
+on a layer over the trees, which stay at the confirmed state for the next
+transaction.
+
+`C7PoolState` (`scan.pool`) holds the trees by parts, so that a path costs
+little and nothing is built twice:
+
+```js
+const pool = new C7PoolState();            // one for each wallet
+const scan = await scanC7Pool({ rpc, deployment, identity, pool, checkpointStore });
+const tx = await buildC7Transaction({ packet, scan, manifest, deployment });
+```
+
+- **The note tree and the tree of historical roots** are append-only. The
+  state keeps their frontiers and the roots of their complete subtrees of
+  1024 leaves; a path reads the values of one subtree, from the state part
+  that holds them, and takes the rest from the subtree roots.
+- **The nullifier tree and the tree of commitments seen** are indexed
+  trees. The scan that verifies the spends builds them once and keeps their
+  levels at a transition with 10 confirmations; later scans and
+  transactions apply only what was confirmed since, on a layer over them.
+  When that base is 1024 transitions behind, it moves forward and its levels
+  are saved again.
+- A base that does not give the opening of the scanned state (a deep
+  reorganization, or damaged pages) is dropped, and the trees are built
+  again from the values.
+
+The state holds public data only. With a `checkpointStore` it is kept
+between sessions, as described in
+[kept state](chain-scanning.md#kept-state); without one it lasts as long
+as the object. A scan result without `pool`, as from versions before 0.5.0,
+must carry `events`, from which every call builds the four trees.
+
+Measured with a pool of 100,000 transitions (140,000 notes, 50,000
+nullifiers), without the proof:
+
+| | Chrome 158, desktop | Node 24, desktop |
+| --- | --- | --- |
+| First transaction in 0.4.2, which replayed every transition | 27 min 44 s | |
+| Verifying the spends, first scan of the wallet | 21 s | 58 s |
+| Verifying the spends, reopening with nothing new | 0.9 s | 2.0 s |
+| Path of a note and transaction, after a scan | 140 ms | 360 ms |
+| Next transaction | 62 ms | 161 ms |
+
 ## Confirmed-chain recovery
 
-`scanC7Pool({ rpc, deployment, identity, reserved, strategy,
-historyPageLimit, checkpointStore, signal, onProgress })` rebuilds the pool
-from the pinned birth and recovers the identity's notes; see
+`scanC7Pool({ rpc, deployment, identity, reserved, pool, checkpointStore,
+chunkSource, birthHeight, detectionBudgetMs, viewTags, onState, strategy,
+signal, onProgress })` follows the pool from the pinned birth, or from the
+state it kept, and recovers the identity's notes; see
 [chain scanning](chain-scanning.md). A note is spendable only under a
 historical root with at least two confirmations and while not reserved by an
-outstanding operation. Reservations do not decrease the owned balance. The
-result includes private plaintext notes and paths; keep it inside the worker.
+outstanding operation, and the worker offers it for payment only once the
+spends of the pool are verified. Reservations do not decrease the owned
+balance. The result includes private plaintext notes and gives their paths;
+keep it inside the worker.
 
 ## Dedicated worker
 
@@ -182,6 +236,13 @@ do not use it as an automatic fallback after a missing or unreadable store.
 storage (`C7 private journal: refusing to replace existing history`), on a
 device using the same words, family, account and passphrases.
 
+`openJournal({ create: true, birth })` also records the block the
+application made the wallet words after, `{height, hash}` from
+`c7WalletBirth(rpc)`. Scans then skip the records of older pool history
+while that block is in the chain. Give it only for words made now, never for
+imported words. `forgetBirth()` drops it: the next scans search the whole
+history, for words that turned out to have received notes before.
+
 * **Reservations.** A draft reserves the spent notes and the funding coin
   before proving. Atomic compare-and-swap prevents two tabs that share the
   store from reserving the same resource.
@@ -209,8 +270,10 @@ device using the same words, family, account and passphrases.
   contains no words or keys.
 
 History is bounded to 256 operations and 4 MB of plaintext; exhaustion fails
-closed. No automatic pruning or silent reset is performed. The scan caches
-use the same store under separate keys and are not part of the backup.
+closed. No automatic pruning or silent reset is performed. The pool state
+uses the same store under separate keys (see
+[kept state](chain-scanning.md#kept-state)) and is not part of the backup:
+a wallet restored on another device reads the pool again.
 
 ## Exposure and cancellation
 
@@ -234,8 +297,9 @@ across disconnected devices: restore current pending history, avoid
 simultaneous independent devices and never assume that an older backup
 cancels a packet.
 
-The scanner replays validated transactions from the pinned birth, using
-optional encrypted caches to avoid redownloading completed work from a
-trusted archival, fully validating RPC; it is not an SPV client. Production
+The scanner follows validated transitions from the pinned birth, read from
+a trusted archival, fully validating RPC, and keeps the public state of the
+pool in the application's store so that it reads only what is new; it is
+not an SPV client. Production
 ceremony and independent cryptographic review remain required for real-value
 use.

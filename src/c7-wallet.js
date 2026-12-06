@@ -100,6 +100,9 @@ export class C7WalletIdentity {
     return next;
   }
 
+  /** The incoming view key of this account, for view tag matching in other threads (c7ViewTagMatches). */
+  incomingViewKey() { return this.#account.incomingViewKey(); }
+
   /** Finds this account's notes among published records with the full scanner
    * (ownership checked, nullifier computed). Order of records does not matter. */
   scanRecords(entries, knownAddresses = []) {

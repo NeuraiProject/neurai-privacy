@@ -57,6 +57,8 @@ export declare function bech32mDecode(text: string): { hrp: string; bytes: Uint8
 export declare const C7_PROFILE: 'C7-XNA-TEST-v1';
 export declare const C7_DERIVATION: 'NeuraiZK/v3';
 export declare const C7_RECORD_BYTES: 230;
+/** A note record as a compact row of the pool history carries it. */
+export declare const C7_COMPACT_RECORD_BYTES: 148;
 export declare class C7Error extends Error { readonly reason: string }
 export declare function c7XnaAssetId(): Uint8Array;
 export declare function c7PoolDomain(birth: { genesis: string; emission: string; identity: string }): Uint8Array;
@@ -66,11 +68,14 @@ export declare function isC7Descriptor(value: unknown): value is C7Descriptor;
 export declare function encodeC7Address(descriptor: RecipientDescriptor, network: NzkNetwork): string;
 export declare function decodeC7Address(address: string, scope: NzkPoolScope): C7Descriptor;
 export declare function sealC7Note(options: { descriptor: RecipientDescriptor; amountAtomic: bigint | string; rho?: Uint8Array }): { note: Uint8Array; cm: Uint8Array; record: Uint8Array };
+/** What a compact row keeps of a 230-byte record: view tag, ephemeral key and ciphertext bytes 65 to 180. */
+export declare function c7CompactRecord(record: Uint8Array): Uint8Array;
 /** Descriptor of a C7 address: the diversifier is always present. */
 export type C7Descriptor = RecipientDescriptor & { d: string };
 export declare class C7Account {
   constructor(root: Uint8Array, options: { family: NzkFamily; account?: number; domain: string | Uint8Array; assetId: string | Uint8Array });
   descriptor(chain: 0 | 1, index: number): C7Descriptor;
+  /** Takes a record of 230 bytes or the 148 bytes of a compact row. */
   scan(record: Uint8Array, cm: Uint8Array, options?: { full?: boolean; checkTag?: boolean }): { status: 'received' | 'owned'; ownership: 'unverified' | 'verified'; chain: 0 | 1; index: number; amountAtomic: bigint; note: Uint8Array; d: Uint8Array; cm: Uint8Array; nf?: Uint8Array };
   spendKeys(chain: 0 | 1, index: number): { spendSecret: Uint8Array; owner: Uint8Array; nk: Uint8Array };
   lock(): void;
@@ -104,6 +109,9 @@ export declare class C7WalletIdentity {
   issueNext(options?: { force?: boolean }): number;
   scanRecords(entries: Array<{ record: Uint8Array; cm: Uint8Array }>, knownAddresses?: NzkAddressRef[]): Array<{ position: number; owned: { note: Uint8Array; cm: Uint8Array; amountAtomic: bigint; nf: Uint8Array; address: NzkAddressRef }; address: NzkAddressRef }>;
   openRecord(record: Uint8Array, commitment: Uint8Array): { note: Uint8Array; cm: Uint8Array; amountAtomic: bigint; nf: Uint8Array; address: NzkAddressRef } | null;
+  /** The incoming view key (32 bytes) for c7ViewTagMatches and createC7ViewTagPool. It reads the notes paid to this
+   * account and cannot spend them: give it only to threads of this application. */
+  incomingViewKey(): Uint8Array;
   prepareC7Deposit(wallet: import('./worker.js').C7OperationWallet, options: C7Prepare<import('./worker.js').C7DepositRequest, 'domain' | 'assetId' | 'recipient'> & { recipient?: RecipientDescriptor }): import('./worker.js').C7OperationPrepared;
   prepareC7Transfer(wallet: import('./worker.js').C7OperationWallet, options: C7Prepare<import('./worker.js').C7TransferRequest, 'domain' | 'assetId' | 'spent' | 'root' | 'change'> & { consumed: import('./worker.js').C7RecoveredNote }): import('./worker.js').C7OperationPrepared;
   prepareC7Withdrawal(wallet: import('./worker.js').C7OperationWallet, options: C7Prepare<import('./worker.js').C7WithdrawalRequest, 'domain' | 'assetId' | 'spent' | 'root' | 'change'> & { consumed: import('./worker.js').C7RecoveredNote }): import('./worker.js').C7OperationPrepared;

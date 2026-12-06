@@ -33,5 +33,15 @@ export class IndexedDbJournalStore {
   }
   read(key) { return this.#run(key, null, null, false); }
   compareAndSwap(key, expected, replacement) { return this.#run(key, expected, replacement, true); }
+  /** Deletes an entry: pages of the pool state that no head names any more. */
+  async remove(key) {
+    const db = await this.#database;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('journals', 'readwrite');
+      tx.objectStore('journals').delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onabort = tx.onerror = () => reject(tx.error ?? new Error('Journal storage transaction failed'));
+    });
+  }
   async close() { (await this.#database).close(); }
 }

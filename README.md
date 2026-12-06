@@ -12,6 +12,107 @@ only receives read-only calls until the application publishes a transaction.
 > keys come from a public setup and nothing has been independently audited.
 > Do not use them for funds of value.
 
+## 0.5.0: the pool state kept by parts
+
+A wallet now reads the history of the pool once, keeps its public state in
+the application's store and, after that, reads only what happened since its
+last scan. A busy pool no longer makes every session, or every first
+payment, read and hash the whole history again.
+
+**Reading the pool**
+
+- The scanner reads the buried history from **sealed chunks** of 1024
+  transitions (`getprivacypoolchunks`, `getprivacypoolchunk`), the rest as
+  **compact rows** (`getprivacypoolupdates` with `{"format": "compact"}`),
+  and falls back to transactions with older nodes. Both need
+  `-privacypoolindex` on the node for the pool.
+- A chunk has a state part, which the wallet keeps, and a records part,
+  read once to find its notes. Both are named by their SHA-256, so any
+  server can hand them out: `chunkBaseUrl` or `fetchChunk` in the worker,
+  `c7PoolChunkFiles` for `scanC7Pool`. The node's
+  `contrib/privacypool/export_chunks.py` writes them as files.
+- A node that serves no chunks still works: the wallet seals the same state
+  parts itself.
+
+**Kept state**
+
+- The public state of the pool lives in the store the application gives
+  the worker, next to the journal: an encrypted head
+  (`c7-pool-head-v1:…`), the state parts shared by every wallet of the
+  device (`c7-pool-state-v1:…`) and pages of each wallet
+  (`c7-pool-page-v1:…`). For a pool of 100,000 transitions it takes
+  14.6 MB; for one million, 142 MB.
+- The store's `remove(key)` is optional. With it, pages that no head names
+  are removed, and so are the scan caches of earlier releases
+  (`c6-scan-state-v2:…`, `c6-scan-prefix-v1:…`). `C7WorkerClient` forwards
+  it as the new `journal-remove` message, only for those keys.
+- `C7PoolState` holds the state in memory. Give one to every scan and
+  transaction of a wallet (`pool` option); the worker does.
+
+**Three states and a search in slices**
+
+- Each scan result has `status`: `detectedFrom`, `detectionComplete`,
+  `spendsVerified` and `readyToPay`. The worker sends two `scan` messages
+  per scan: the balance as read, then the verified one. A note is offered
+  for payment only once the spends are verified.
+- `scan({ detectionBudgetMs })` bounds the time one call spends looking for
+  the wallet's notes in older history; the next call goes on. Payments do
+  not wait for that search.
+- `C7WorkerClient` takes `onScan(reply)` for every balance.
+
+**Birth block and first download**
+
+- `c7WalletBirth(rpc)` gives a block for wallet words the application makes
+  now. `openJournal({ create: true, birth })` keeps it, and scans skip the
+  records of older history. `forgetBirth()` searches the whole history
+  again. Never give a birth for imported words.
+- `c7PoolDownloadEstimate(rpc, deployment, { birthHeight })` says about how
+  much the first reading downloads, to ask before a large download on
+  mobile data.
+
+**View tag threads**
+
+- The worker options `viewTagThreads` and `spawnViewTagWorker` test view
+  tags in other threads, with the new entry
+  `@neuraiproject/neurai-privacy/view-tag-worker`. On a desktop, four
+  threads tested 3677 records a second against 949 on one thread.
+  `createC7ViewTagPool` and `serveC7ViewTags` do the same outside the
+  worker.
+
+**Changed APIs**
+
+- `buildC7Transaction` returns a promise. It takes the public trees from
+  `scan.pool` and gives `poolSequence`.
+- A `scanC7Pool` result has `status`, `pool`, `sequence`, `spent`,
+  `notePath(note)`, `transitionWith(...)` and `spentNullifier(...)`, and no
+  longer `events`, `records`, `nullifiers` or `ignoredRecords`. A note's
+  `path` is null until `await scan.notePath(note)`.
+- New exports. Client: `c7WalletBirth`, `C7_BIRTH_MARGIN`,
+  `c7PoolDownloadEstimate`, `C7_CHUNK_STATE_BYTES`,
+  `C7_CHUNK_RECORDS_BYTES`. Worker: `C7PoolState`, `C7MemoryStore`,
+  `c7PoolChunkFiles`, `MAX_C7_POOL_CHUNK_BYTES`, `createC7ViewTagPool`,
+  `serveC7ViewTags`, `c7ViewTagMatches`.
+- Scanner error codes added: `C7_CHUNKS_UNAVAILABLE`, `C7_ROWS_UNAVAILABLE`,
+  `C7_KEPT_MISMATCH`, `C7_STATE_DROPPED`, `C7_CHAIN_MOVED`, `C7_HEAD_RACE`,
+  `C7_PAGE_MISSING` and `C7_PART_MISSING`. `scanC7Pool` reads again by
+  itself after the last four, and once after it dropped a kept state.
+
+**Measured** with a pool of 100,000 transitions, 40 per block, on a desktop
+(Chrome 158, four view tag threads, chunks from a file server):
+
+| | 0.5.0 |
+| --- | --- |
+| First scan: balance shown | 18 s |
+| First scan: ready to pay | 41 s |
+| First scan: every older note found | 48 s |
+| Reopening with nothing new | 0.9 s |
+| Reopening after 1000 new transitions | 3.6 s |
+| Path and transaction, then the next transaction | 140 ms, 62 ms |
+
+With one million transitions, in Node: ready to pay after 14 min the first
+time, every older note found after 21 min, and 3.6 s to reopen. Measures on
+phones are pending.
+
 ## 0.4.1: pool fees with the Poseidon work
 
 From the NIP-028 height (testnet from block 10) the Poseidon work of a pool
@@ -138,8 +239,10 @@ builder, the worker, its client and the durable journal.
   The worker rebuilds the public tree transition against the latest
   confirmed state when it builds the transaction, and `rebuild` does it
   again later without proving again.
-- **Chain scanning.** It rebuilds the pool state from a pinned birth, checks
-  each transition against the pinned contract and finds the wallet's notes.
+- **Chain scanning.** It reads the pool state from a pinned birth, checks
+  each transition against the pinned contract, keeps that state between
+  sessions so that later scans read only what is new, and finds the
+  wallet's notes.
 - **Publication helpers.** They recheck inputs, ask the node whether it
   accepts a transaction, broadcast it and report an unknown outcome as
   uncertain instead of guessing.
@@ -160,8 +263,9 @@ dependency because snarkjs is GPL-3.0 licensed.
 
 | Import | Load it in | Contents |
 | --- | --- | --- |
-| `@neuraiproject/neurai-privacy/client` | The page | Exact amounts, pool RPC checks, publication, `validateC7Deployment`, `c7Intent`, `IndexedDbJournalStore` and `C7WorkerClient`. No key or note cryptography and no secrets. |
-| `@neuraiproject/neurai-privacy/worker` | A dedicated Web Worker | `startC7PoolWorker`, the scanner, the operation and J2 wallets, the transaction builder and the artifact loader. |
+| `@neuraiproject/neurai-privacy/client` | The page | Exact amounts, pool RPC checks, publication, `validateC7Deployment`, `c7Intent`, `IndexedDbJournalStore`, `C7WorkerClient`, `c7WalletBirth` and `c7PoolDownloadEstimate`. No key or note cryptography and no secrets. |
+| `@neuraiproject/neurai-privacy/worker` | A dedicated Web Worker | `startC7PoolWorker`, the scanner and `C7PoolState`, the operation and J2 wallets, the transaction builder, the artifact loader and the view tag threads. |
+| `@neuraiproject/neurai-privacy/view-tag-worker` | Workers started by the pool worker | Matches view tags for the scanner (`viewTagThreads`). Holds only the incoming view key. |
 | `@neuraiproject/neurai-privacy/browser` | Browser or worker | Everything above plus `C7WalletIdentity`, `C7Account`, C7 addresses and notes, the wallet root and the building blocks (Poseidon, CP1 notes, vault). |
 | `@neuraiproject/neurai-privacy` | Node | The same API as the browser entry, as ESM and CommonJS. Bundlers resolve it to the browser entry. |
 
@@ -194,35 +298,42 @@ startC7PoolWorker({
   expectedGenesis: config.manifest.network, expectedCommitment: config.manifest.commitment,
   artifacts: config.artifacts, artifactBaseUrl: new URL('/privacy-c7/', self.location.origin).href,
   reservations: [], buildTransactions: true, durableJournal: true,
+  // Optional: the sealed chunks of the pool history as static files.
+  chunkBaseUrl: new URL('/privacy-c7-chunks/', self.location.origin).href,
 });
 ```
 
 The worker checks that the deployment, the manifest and the two pins agree,
 and that the domain derives from the deployment's birth. `expectedGenesis`
 and `manifest.network` are the genesis in internal byte order (the reverse
-of `getblockhash(0)`).
+of `getblockhash(0)`). To search older history for the wallet's notes in
+several threads, add `viewTagThreads` and `spawnViewTagWorker` as in
+[view tag threads](docs/architecture.md#view-tag-threads).
 
 The page talks to it through `C7WorkerClient`. The client forwards only
-read-only RPC methods and the encrypted journal reads and writes, and runs
-one operation at a time.
+read-only RPC methods and the reads, writes and removals of the store, and
+runs one operation at a time.
 
 ```js
 import { getRPC } from '@neuraiproject/neurai-rpc';
-import { C7WorkerClient, IndexedDbJournalStore, admitTransaction, publishTransaction } from '@neuraiproject/neurai-privacy/client';
+import { C7WorkerClient, IndexedDbJournalStore, c7WalletBirth, admitTransaction, publishTransaction } from '@neuraiproject/neurai-privacy/client';
 
 const rpc = getRPC(rpcUser, rpcPassword, rpcUrl);
 const store = new IndexedDbJournalStore({ name: 'neurai-c7-private-journal-v1' });
 const pool = new C7WorkerClient({
   worker: new Worker(new URL('./pool.worker.js', import.meta.url), { type: 'module' }),
   rpc, store, onStage: text => showProgress(text),
+  // Every balance as it is known: first as read, then with the spends verified.
+  onScan: reply => showBalance(reply.result),
   onCrash: () => showLocked(), // the worker lost its keys; open the wallet in a new worker
 });
 
 const { identity } = await pool.derive({ mnemonic, passphrase, zkPassphrase: '', family: 'legacy', account: 0 });
 showReceivingAddress(identity.addresses.current.address); // tnzk1...
-await pool.openJournal({ create: firstUseOnThisDevice });   // see below
-const { scan } = await pool.scan();
-showBalance(scan.result.balanceAtomic, scan.result.spendableAtomic);
+// Words the application made just now have a birth block; see below.
+await pool.openJournal(wordsMadeNow ? { create: true, birth: await c7WalletBirth(rpc) } : {});
+let { scan } = await pool.scan({ detectionBudgetMs: 4000 });
+while (!scan.result.status.detectionComplete) ({ scan } = await pool.scan({ detectionBudgetMs: 4000 }));
 
 // Pay 200 XNA from one of the wallet's notes. The worker adds the change, so
 // this is a T2 transaction: 0.2 XNA is the lowest fee level that covers it.
@@ -257,8 +368,19 @@ the signed bytes with `recordSigned` before admitting them.
 `openJournal()` without `create` fails with `C6 private journal missing: …`
 when this browser has no history for the wallet. Use `create: true` only for
 genuinely new use, or restore an exported backup with
-`openJournal({ backup })`. The full flow, the journal rules and the failure
-cases are in the [transaction lifecycle](docs/transaction-lifecycle.md) and
+`openJournal({ backup })`. Give a `birth` only for words the application has
+just made: scans then skip the records of older pool history. Imported
+words may have received notes before, and have none; `forgetBirth()` drops
+one given by mistake.
+
+The scan loop above searches older history for the wallet's notes in
+slices of four seconds, while the wallet can already pay with the notes it
+found; `scan.result.status` says how far it went (see
+[the three states of a scan](docs/chain-scanning.md#the-three-states-of-a-scan)).
+The first scan on a device downloads the sealed history of the pool;
+`c7PoolDownloadEstimate` says about how much, to ask first on mobile data.
+The full flow, the journal rules and the failure cases are in the
+[transaction lifecycle](docs/transaction-lifecycle.md) and
 [C7 operations](docs/C7-OPERATIONS.md).
 
 The application provides these parts:
@@ -267,8 +389,15 @@ The application provides these parts:
   forms D, T1, T2, T3, W and J2 under `artifactBaseUrl`, or pass
   `fetchArtifact`. The worker checks each size and SHA-256 before use.
 - **A node with indexes.** The scanner reads the pool history with
-  `getprivacypoolupdates` and falls back to `getspentinfo`; both need
-  `-spentindex` and `-txindex`. Without a spent index it replays blocks.
+  `getprivacypoolchunks`, `getprivacypoolchunk` and `getprivacypoolupdates`
+  and falls back to `getspentinfo`; all need `-spentindex` and `-txindex`,
+  and the chunks and rows `-privacypoolindex` for the pool. Without a spent
+  index it replays blocks. The sealed chunks of the history can also be
+  served as static files (`chunkBaseUrl`).
+- **A store that keeps the pool state.** The store given to `C7WorkerClient`
+  holds the journal and the public state of the pool: about 15 MB for a pool
+  of 100,000 transitions. `IndexedDbJournalStore` has the `remove` that lets
+  the worker drop pages it no longer uses.
 - **Transparent signing.** The worker never sees transparent keys. Deposit
   funding coins and withdrawal destinations can be Legacy P2PKH, strict PQ
   (`OP_2`) or strict ECDSA (`OP_3`).
@@ -315,8 +444,9 @@ publication carries `uncertain: true` and is not retried automatically.
 
 Use a service that advertises `getblock`, `getbestblockhash`, `getspentinfo`,
 `getrawmempool` and `decoderawtransaction`, and preferably
-`getprivacypoolupdates`, which lets the scanner read the pool history in a
-few pages instead of several calls per pool operation (see
+`getprivacypoolupdates`, `getprivacypoolchunks` and `getprivacypoolchunk`,
+which let the scanner read the pool history in a few calls instead of
+several calls per pool operation (see
 [chain scanning](docs/chain-scanning.md)). The adapter refuses unavailable
 and node-wallet methods locally and preserves native null/script/witness
 responses. It never uses `address.get_state` as an alternative RPC schema.

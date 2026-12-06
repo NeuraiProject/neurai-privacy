@@ -1,6 +1,7 @@
 import {
-  rpcAmountToSatoshis
-} from "./chunk-CDKZ2CUX.js";
+  rpcAmountToSatoshis,
+  validateC7Deployment
+} from "./chunk-NCSWD2VE.js";
 
 // src/wallet-service-rpc.js
 var HASH = /^[0-9a-f]{64}$/;
@@ -18,6 +19,8 @@ var READ_METHODS = /* @__PURE__ */ new Set([
   "decoderawtransaction",
   "getprivacypoolinfo",
   "getprivacypoolupdates",
+  "getprivacypoolchunks",
+  "getprivacypoolchunk",
   "getaddressbalance",
   "getaddressdeltas",
   "getaddressutxos",
@@ -115,7 +118,9 @@ var POOL_READ_RPC_METHODS = Object.freeze([
   "getrawtransaction",
   "gettxout",
   "getspentinfo",
-  "getprivacypoolupdates"
+  "getprivacypoolupdates",
+  "getprivacypoolchunks",
+  "getprivacypoolchunk"
 ]);
 function isPoolReadRpc(method) {
   return POOL_READ_RPC_METHODS.includes(method);
@@ -254,6 +259,16 @@ var IndexedDbJournalStore = class {
   compareAndSwap(key, expected, replacement) {
     return this.#run(key, expected, replacement, true);
   }
+  /** Deletes an entry: pages of the pool state that no head names any more. */
+  async remove(key) {
+    const db = await this.#database;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction("journals", "readwrite");
+      tx.objectStore("journals").delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onabort = tx.onerror = () => reject(tx.error ?? new Error("Journal storage transaction failed"));
+    });
+  }
   async close() {
     (await this.#database).close();
   }
@@ -274,14 +289,19 @@ var C7WorkerClient = class {
   #rpc;
   #store;
   #stage;
+  #scan;
   #pending = null;
   #stopped = false;
-  constructor({ worker, rpc, store, onStage, onCrash }) {
+  /** `store` holds the encrypted journal and the pool state: read, compareAndSwap and, to drop pages no longer
+   * used, remove. `onStage(message, progress)` follows a request; `onScan(reply)` gets each balance as it is known,
+   * the one read before the spends of the pool are verified and the verified one. */
+  constructor({ worker, rpc, store, onStage, onScan, onCrash }) {
     if (!worker || typeof rpc !== "function" || !store?.read || !store?.compareAndSwap) throw Error("C7 worker, RPC and durable CAS store required");
     this.#worker = worker;
     this.#rpc = rpc;
     this.#store = store;
     this.#stage = onStage;
+    this.#scan = onScan;
     worker.onmessage = (e) => {
       void this.#handle(e.data);
     };
@@ -302,11 +322,11 @@ var C7WorkerClient = class {
   }
   async #handle(data) {
     if (this.#stopped) return;
-    if (["rpc", "journal-read", "journal-write"].includes(data?.type)) {
+    if (["rpc", "journal-read", "journal-write", "journal-remove"].includes(data?.type)) {
       let result, error;
       try {
         if (data.type === "rpc") {
-          if (!["getblockchaininfo", "getblockhash", "getblockcount", "getbestblockhash", "getblock", "getrawtransaction", "gettxout", "getspentinfo", "getprivacypoolupdates"].includes(data.method)) throw Error("C7 worker RPC must be read-only");
+          if (!["getblockchaininfo", "getblockhash", "getblockcount", "getbestblockhash", "getblock", "getrawtransaction", "gettxout", "getspentinfo", "getprivacypoolupdates", "getprivacypoolchunks", "getprivacypoolchunk"].includes(data.method)) throw Error("C7 worker RPC must be read-only");
           result = await this.#rpc(data.method, data.params);
           if (result === void 0) throw Error("C7 RPC returned no result: " + data.method);
           if (result?.error) throw Error(errorText(result.error));
@@ -315,6 +335,13 @@ var C7WorkerClient = class {
           if (data.type === "journal-write") {
             if (typeof data.replacement !== "string" || data.replacement.length > 8001e3 || !(data.expected === null || typeof data.expected === "string")) throw Error("C7 encrypted journal bounds");
             result = await this.#store.compareAndSwap(data.key, data.expected, data.replacement);
+          } else if (data.type === "journal-remove") {
+            if (!/^(c7-pool-page-v1|c6-scan-state-v2|c6-scan-prefix-v1):/.test(data.key)) throw Error("C7 worker may not remove this entry");
+            if (typeof this.#store.remove !== "function") result = null;
+            else {
+              await this.#store.remove(data.key);
+              result = true;
+            }
           } else result = await this.#store.read(data.key);
         }
       } catch (e) {
@@ -324,9 +351,10 @@ var C7WorkerClient = class {
       return;
     }
     if (data?.type === "stage") {
-      this.#stage?.(data.message);
+      this.#stage?.(data.message, data.progress);
       return;
     }
+    if (data?.type === "scan") this.#scan?.(data);
     if (!this.#pending) return;
     if (data.type === "done") {
       const p = this.#pending;
@@ -356,8 +384,15 @@ var C7WorkerClient = class {
   openJournal(options = {}) {
     return this.request("journal-open", options);
   }
-  scan() {
-    return this.request("scan");
+  /** `detectionBudgetMs` bounds the time this scan spends looking for the wallet's notes in older pool history; the
+   * reply's `status.detectionComplete` says whether the search is over, and the next scan goes on with it. */
+  scan(options = {}) {
+    return this.request("scan", options.detectionBudgetMs === void 0 ? {} : { detectionBudgetMs: options.detectionBudgetMs });
+  }
+  /** «Search from the start»: forgets the birth block of the history and the one given to derive, so the next scans
+   * look for the wallet's notes in the whole pool history. */
+  forgetBirth() {
+    return this.request("forget-birth");
   }
   async prepare(options) {
     return (await this.request("prepare", options)).prepared.result;
@@ -389,6 +424,32 @@ var C7WorkerClient = class {
   }
 };
 
+// src/c7-birth.js
+var C7_BIRTH_MARGIN = 10;
+async function c7WalletBirth(rpc, { margin = C7_BIRTH_MARGIN } = {}) {
+  if (typeof rpc !== "function" || !Number.isSafeInteger(margin) || margin < 0) throw Error("C7 birth: options");
+  const tip = await rpc("getblockcount", []);
+  if (!Number.isSafeInteger(tip) || tip < 0) throw Error("C7 birth: tip");
+  const height = Math.max(0, tip - margin), hash = await rpc("getblockhash", [height]);
+  if (typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)) throw Error("C7 birth: block hash");
+  return { height, hash };
+}
+var C7_CHUNK_STATE_BYTES = 1e5;
+var C7_CHUNK_RECORDS_BYTES = 25e4;
+async function c7PoolDownloadEstimate(rpc, deployment, { birthHeight = null } = {}) {
+  if (typeof rpc !== "function" || !(birthHeight === null || Number.isSafeInteger(birthHeight) && birthHeight >= 0)) throw Error("C7 download estimate: options");
+  const [txid, vout] = validateC7Deployment(deployment).anchor.outpoint.split(":");
+  let list;
+  try {
+    list = await rpc("getprivacypoolchunks", [{ txid, vout: Number(vout) }, 0]);
+  } catch {
+    return null;
+  }
+  if (list?.format !== "c7-compact-v2" || !Array.isArray(list.chunks)) return null;
+  const searched = list.chunks.filter((c) => birthHeight === null || !(c?.last_height < birthHeight)).length;
+  return { chunks: list.chunks.length, bytes: list.chunks.length * C7_CHUNK_STATE_BYTES + searched * C7_CHUNK_RECORDS_BYTES };
+}
+
 export {
   createWalletServiceRpc,
   LEGACY_P2PKH,
@@ -404,6 +465,11 @@ export {
   publishTransaction,
   publicationStatus,
   IndexedDbJournalStore,
-  C7WorkerClient
+  C7WorkerClient,
+  C7_BIRTH_MARGIN,
+  c7WalletBirth,
+  C7_CHUNK_STATE_BYTES,
+  C7_CHUNK_RECORDS_BYTES,
+  c7PoolDownloadEstimate
 };
-//# sourceMappingURL=chunk-HJR5JWN5.js.map
+//# sourceMappingURL=chunk-X3UZZTT4.js.map

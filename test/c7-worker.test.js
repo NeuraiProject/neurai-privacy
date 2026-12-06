@@ -1,7 +1,7 @@
 /* C7 proving worker and its main-thread client, wired through an in-memory
  * message channel, an in-memory CAS store and the in-memory chain. Artifacts are
  * pinned dummies and the prover is synthetic; everything else is the real code. */
-import { test } from 'node:test';
+import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -45,8 +45,8 @@ function connect(chain, store, overrides = {}) {
   const handle = sdk.startC7PoolWorker({ scope, snarkjs, manifest, deployment, domain: fixture.domain, assetId: fixture.assetId,
     network: 'testnet', expectedGenesis: manifest.network, expectedCommitment: manifest.commitment, artifacts, fetchArtifact,
     reservations: [], buildTransactions: true, durableJournal: true, ...overrides });
-  const stages = [], client = new sdk.C7WorkerClient({ worker, rpc: chain.rpc, store, onStage: m => stages.push(m) });
-  return { client, handle, stages };
+  const stages = [], scans = [], client = new sdk.C7WorkerClient({ worker, rpc: chain.rpc, store, onStage: m => stages.push(m), onScan: m => scans.push(m.result) });
+  return { client, handle, stages, scans };
 }
 /** Fill the funding input with a Legacy SIGHASH_ALL signature shape, as the host signer would. */
 function signFunding(raw, index, hashType = '01') {
@@ -75,7 +75,7 @@ test('C7 worker refuses foreign pins and non-derived wallets', async () => {
 
 test('C7 worker derives, keeps a durable journal, prepares, signs and reconciles a deposit and a transfer', async () => {
   const chain = new C7Chain({ deployment, manifest }), store = memoryStore();
-  const { client, stages } = connect(chain, store);
+  const { client, stages, scans } = connect(chain, store);
   const derived = await client.derive({ family: 'legacy', mnemonic: nzk.mnemonic, passphrase: nzk.passphrase });
   assert.equal(derived.identity.addresses.kind, 'derived'); assert.match(derived.identity.addresses.current.address, /^tnzk1/);
   await client.openJournal({ create: true });
@@ -93,9 +93,14 @@ test('C7 worker derives, keeps a durable journal, prepares, signs and reconciles
   assert.equal(recorded.txid, readC7RawTransaction(signed).txid); assert.notEqual(recorded.txid, prepared.transaction.txid);
   await client.broadcastAttempt(prepared.operationId);
   chain.mine({ raws: [signed] }); chain.mine();
+  scans.length = 0;
   const reply = await client.scan();
   scan = reply.scan.result;
   assert.equal(scan.balanceAtomic, String(500n * XNA)); assert.equal(scan.spendableAtomic, String(500n * XNA));
+  // The host gets the balance as read, with nothing offered for payment, and then the one with the spends verified.
+  assert.deepEqual(scans.map(s => [s.balanceAtomic, s.spendableAtomic, s.status.spendsVerified, s.status.readyToPay]),
+    [[String(500n * XNA), '0', false, false], [String(500n * XNA), String(500n * XNA), true, true]]);
+  assert.deepEqual(scans[1], scan);
   assert.deepEqual(reply.journal.operations.map(o => [o.action, o.outcome]), [['deposit', 'confirmed']]);
   assert.equal(scan.notes[0].cm.length, 64); assert.equal('note' in scan.notes[0] || 'path' in scan.notes[0], false, 'no private data leaves the worker');
 
@@ -130,4 +135,94 @@ test('C7 worker derives, keeps a durable journal, prepares, signs and reconciles
   const next = (await again.client.newAddress()).addresses;
   assert.match(next.addresses.current.address, /^tnzk1/); assert.equal(next.addresses.issued, 1);
   again.client.terminate();
+
+  // A worker that is told where the sealed chunks of the history are reads them from there: the node lists them.
+  // The state parts come in order, and the records parts newest first.
+  chain.history = 'current'; chain.chunks = { rows: 1, confirmations: 2 };
+  const found = chain.sealed().found, file = name => name + '.bin';
+  const chunkFiles = new Map(found.flatMap(c => [[file(c.stateHash), c.state], [file(c.recordsHash), c.records]]));
+  const fetchChunk = names => async name => { names.push(name); return { ok: chunkFiles.has(name), arrayBuffer: async () => Uint8Array.from(chunkFiles.get(name)).buffer }; };
+  const mirror = async (names, birthHeight) => {
+    const mirrored = connect(chain, memoryStore(), { fetchChunk: fetchChunk(names) });
+    await mirrored.client.derive({ family: 'legacy', mnemonic: nzk.mnemonic, passphrase: nzk.passphrase, birthHeight });
+    chain.chunkCalls = [];
+    try { return (await mirrored.client.scan()).scan.result; } finally { mirrored.client.terminate(); }
+  };
+  let names = [], mirrored = await mirror(names);
+  assert.equal(mirrored.balanceAtomic, after.scan.result.balanceAtomic);
+  assert.equal(found.length, 2); assert.deepEqual(names, [found[0].stateHash, found[1].stateHash, found[1].recordsHash, found[0].recordsHash].map(file));
+  assert.deepEqual(chain.chunkCalls, [['getprivacypoolchunks', 0]]);
+  assert.deepEqual([mirrored.status.detectionComplete, mirrored.status.detectedFrom], [true, deployment.anchor.height]);
+  // A wallet made after the deposit does not look for its notes before: the chunk of the deposit is not read.
+  const born = found[1].first.height;
+  mirrored = await mirror(names = [], born);
+  assert.equal(mirrored.balanceAtomic, after.scan.result.balanceAtomic);
+  assert.deepEqual(names, [found[0].stateHash, found[1].stateHash, found[1].recordsHash].map(file));
+  assert.deepEqual([mirrored.status.detectionComplete, mirrored.status.detectedFrom], [true, born]);
+  await assert.rejects(mirror([], -1), /birth height/);
+
+  // A history created for words the application made keeps their birth block: the same chunk is skipped, and so it is
+  // after the history is restored from its encrypted backup. A birth block that is not the chain's is not trusted.
+  const withBirth = async (names, open) => {
+    const w = connect(chain, memoryStore(), { fetchChunk: fetchChunk(names) });
+    await w.client.derive({ family: 'legacy', mnemonic: nzk.mnemonic, passphrase: nzk.passphrase });
+    await w.client.openJournal(open);
+    names.length = 0;
+    try { return { scan: (await w.client.scan()).scan.result, backup: await w.client.backup() }; } finally { w.client.terminate(); }
+  };
+  const birth = await sdk.c7WalletBirth(chain.rpc, { margin: (await chain.rpc('getblockcount', [])) - born });
+  assert.deepEqual(birth, { height: born, hash: await chain.rpc('getblockhash', [born]) });
+  const skipped = [found[0].stateHash, found[1].stateHash, found[1].recordsHash].map(file), every = [...skipped, file(found[0].recordsHash)];
+  const made = await withBirth(names = [], { create: true, birth });
+  assert.deepEqual(names, skipped); assert.deepEqual([made.scan.status.detectedFrom, made.scan.balanceAtomic], [born, after.scan.result.balanceAtomic]);
+  const restored = await withBirth(names = [], { backup: made.backup });
+  assert.deepEqual(names, skipped); assert.equal(restored.scan.status.detectedFrom, born);
+  const foreign = await withBirth(names = [], { create: true, birth: { height: born, hash: '00'.repeat(32) } });
+  assert.deepEqual(names, every); assert.equal(foreign.scan.status.detectedFrom, deployment.anchor.height);
+  const imported = await withBirth(names = [], { create: true });
+  assert.deepEqual(names, every); assert.equal(imported.scan.status.detectedFrom, deployment.anchor.height);
+  await assert.rejects(withBirth([], { create: true, birth: { height: -1, hash: birth.hash } }), /birth block/);
+  assert.equal(sdk.C7_BIRTH_MARGIN, 10);
+  // «Search from the start»: the history and the session forget the birth block, the next scan tests the older chunk,
+  // only it, and the backup no longer carries the birth.
+  const searched = connect(chain, memoryStore(), { fetchChunk: fetchChunk(names = []) });
+  try {
+    await searched.client.derive({ family: 'legacy', mnemonic: nzk.mnemonic, passphrase: nzk.passphrase, birthHeight: born });
+    await searched.client.openJournal({ create: true, birth });
+    assert.equal((await searched.client.scan()).scan.result.status.detectedFrom, born);
+    names.length = 0;
+    await searched.client.forgetBirth();
+    const whole = (await searched.client.scan()).scan.result;
+    assert.deepEqual(names, [file(found[0].recordsHash)]);
+    assert.deepEqual([whole.status.detectionComplete, whole.status.detectedFrom, whole.balanceAtomic], [true, deployment.anchor.height, after.scan.result.balanceAtomic]);
+    const plain = await withBirth(names = [], { backup: await searched.client.backup() });
+    assert.deepEqual(names, every); assert.equal(plain.scan.status.detectedFrom, deployment.anchor.height);
+  } finally { searched.client.terminate(); }
+  // What a first synchronisation downloads, for a warning over mobile data: every state part, and the records parts
+  // from the birth on. A node without sealed chunks gives no estimate.
+  const [state, records] = [sdk.C7_CHUNK_STATE_BYTES, sdk.C7_CHUNK_RECORDS_BYTES];
+  assert.deepEqual(await sdk.c7PoolDownloadEstimate(chain.rpc, deployment), { chunks: 2, bytes: 2 * state + 2 * records });
+  assert.deepEqual(await sdk.c7PoolDownloadEstimate(chain.rpc, deployment, { birthHeight: born }), { chunks: 2, bytes: 2 * state + records });
+  assert.equal(await sdk.c7PoolDownloadEstimate(new C7Chain({ deployment, manifest }).rpc, deployment), null);
+  await assert.rejects(sdk.c7PoolDownloadEstimate(chain.rpc, deployment, { birthHeight: -1 }), /options/);
+
+  // Restored words with little time for older notes: a scan tests the newest chunk and stops, its note can be paid
+  // while the older chunk is still untested, the payment tests nothing, and the next scan finishes the search.
+  mock.timers.enable({ apis: ['Date'], now: 1e12 });
+  const sliced = connect(chain, memoryStore(), { fetchChunk: async name => { if (name === file(found[1].recordsHash)) mock.timers.tick(6000); return fetchChunk(names)(name); } });
+  try {
+    await sliced.client.derive({ family: 'legacy', mnemonic: nzk.mnemonic, passphrase: nzk.passphrase });
+    await sliced.client.openJournal({ create: true });
+    await assert.rejects(sliced.client.scan({ detectionBudgetMs: -1 }), /detection budget/);
+    names = [];
+    const partial = (await sliced.client.scan({ detectionBudgetMs: 5000 })).scan.result;
+    assert.deepEqual(names, [found[0].stateHash, found[1].stateHash, found[1].recordsHash].map(file));
+    assert.deepEqual([partial.status.detectionComplete, partial.status.readyToPay, partial.balanceAtomic], [false, true, after.scan.result.balanceAtomic]);
+    names.length = 0;
+    const paid = await sliced.client.prepare({ action: 'withdraw', note: partial.notes[0].cm, amountAtomic: String(100n * XNA), fee: String(transferFee), payoutScript: '76a914' + '44'.repeat(20) + '88ac' });
+    assert.equal(paid.transaction.form, 'W_partial_change'); assert.deepEqual(names, []);
+    const whole = (await sliced.client.scan()).scan.result;
+    assert.deepEqual(names, [file(found[0].recordsHash)]);
+    assert.deepEqual([whole.status.detectionComplete, whole.status.detectedFrom], [true, deployment.anchor.height]);
+  } finally { sliced.client.terminate(); mock.timers.reset(); }
 });

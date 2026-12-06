@@ -8,7 +8,7 @@ import { ristretto255, ristretto255_hasher } from '@noble/curves/ed25519.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { blake2b } from '@noble/hashes/blake2.js';
 import { extract, expand } from '@noble/hashes/hkdf.js';
-import { chacha20poly1305 } from '@noble/ciphers/chacha.js';
+import { chacha20, chacha20poly1305 } from '@noble/ciphers/chacha.js';
 import { BinaryFF1 } from '@noble/ciphers/ff1.js';
 import { encodeNote, decodeNote, noteCommitment } from './notes.js';
 import { poseidonBytes } from './poseidon.js';
@@ -18,8 +18,12 @@ import { bech32mEncode, bech32mDecode, NZK_FAMILIES, NZK_HRP } from './zk-wallet
 export const C7_PROFILE = 'C7-XNA-TEST-v1';
 export const C7_DERIVATION = 'NeuraiZK/v3';
 export const C7_RECORD_BYTES = 230;
+/** A note record as a compact row of the pool history carries it (see c7CompactRecord). */
+export const C7_COMPACT_RECORD_BYTES = 148;
 export const C7_ADDRESS_VERSION = 3;
 const NOTE_BYTES = 169;
+// Version, domain and asset id: the same in every note of an instance.
+const NOTE_HEAD_BYTES = 65;
 const MAX_INDEX = 0x7fffffff;
 const MAX_AMOUNT = 2100000000000000000n;
 const L = 2n ** 252n + 27742317777372353535851937790883648493n;
@@ -243,19 +247,34 @@ export class C7Account {
   }
 
   /** Receive-only scan (steps 1 to 8); full=true adds ownership and nullifier
-   * (steps 9 and 10). Throws C7Error with the reason of the first failed step. */
+   * (steps 9 and 10). Throws C7Error with the reason of the first failed step.
+   * Takes a record of 230 bytes or the 148 bytes of a compact row. A compact
+   * record has no authentication tag: the checks of the note (steps 5 to 8)
+   * accept only the bytes its sender wrote, so the result is the same. */
   scan(record, cm, { full = true, checkTag = true } = {}) {
     this.#assertOpen();
-    if (!(record instanceof Uint8Array) || record.length !== C7_RECORD_BYTES) fail('record-length');
-    if (record[0] !== 2) fail('record-version');
+    const compact = record instanceof Uint8Array && record.length === C7_COMPACT_RECORD_BYTES;
+    if (!compact) {
+      if (!(record instanceof Uint8Array) || record.length !== C7_RECORD_BYTES) fail('record-length');
+      if (record[0] !== 2) fail('record-version');
+    }
     bytes(cm, 32, 'commitment');
-    const epk = record.subarray(2, 34), epkPoint = decodePoint(epk);
+    const at = compact ? 0 : 1, tag = record[at], epk = record.subarray(at + 1, at + 33), ct = record.subarray(at + 33);
+    const epkPoint = decodePoint(epk);
     if (!epkPoint) fail('epk-invalid');
     if (epkPoint.equals(Point.ZERO)) fail('epk-identity');
     const { vtag, key } = tagAndKey(epkPoint.multiply(this.#ivk).toBytes(), epk);
-    if (checkTag && vtag !== record[1]) { key.fill(0); fail('vtag-mismatch'); }
+    if (checkTag && vtag !== tag) { key.fill(0); fail('vtag-mismatch'); }
     let plain;
-    try { plain = chacha20poly1305(key, NONCE, noteAad(this.#domain, cm)).decrypt(record.subarray(34)); }
+    try {
+      if (compact) {
+        // The key stream goes on at byte 65 of the plaintext: block counter 2, one byte in.
+        const skip = NOTE_HEAD_BYTES % 64, padded = new Uint8Array(skip + ct.length);
+        padded.set(ct, skip);
+        const tail = chacha20(key, NONCE, padded, undefined, 1 + Math.floor(NOTE_HEAD_BYTES / 64)).subarray(skip);
+        plain = concat([1], this.#domain, this.#assetId, tail);
+      } else plain = chacha20poly1305(key, NONCE, noteAad(this.#domain, cm)).decrypt(ct);
+    }
     catch { fail('aead-failed'); }
     finally { key.fill(0); }
     const note = plain.slice(0, NOTE_BYTES), d = plain.slice(NOTE_BYTES);
@@ -282,6 +301,11 @@ export class C7Account {
     } finally { keys.spendSecret.fill(0); }
   }
 
+  /** The incoming view key (ivk, 32 bytes little endian): with it, c7ViewTagMatches tells which records may be this
+   * account's. It finds and reads the notes paid to the account and cannot spend them: give it only to threads of
+   * this application. */
+  incomingViewKey() { this.#assertOpen(); return leBytes(this.#ivk, 32); }
+
   lock() {
     this.#prk?.fill(0);
     this.#dk?.fill(0);
@@ -291,7 +315,31 @@ export class C7Account {
   }
 }
 
+/** The places of the records, among `count` compact records one after another in `records` (148 bytes each), whose
+ * view tag is the one the incoming view key `viewKey` gives (C7Account.incomingViewKey): the first step of scan, and
+ * the only costly one for a record of someone else. Only these can be the account's notes; scan says which are. */
+export function c7ViewTagMatches(viewKey, records, count) {
+  const ivk = leInt(bytes(viewKey, 32, 'incoming view key'));
+  if (ivk === 0n || ivk >= L) throw new TypeError('incoming view key');
+  if (!(records instanceof Uint8Array) || !Number.isSafeInteger(count) || count < 0 || records.length < count * C7_COMPACT_RECORD_BYTES) throw new TypeError('compact records');
+  const places = [];
+  for (let i = 0; i < count; i++) {
+    const at = i * C7_COMPACT_RECORD_BYTES, epk = records.subarray(at + 1, at + 33), point = decodePoint(epk);
+    if (!point || point.equals(Point.ZERO)) continue;
+    if (blake(concat(point.multiply(ivk).toBytes(), epk), 'NeuraiZKv3_vtag', 32)[0] === records[at]) places.push(i);
+  }
+  return places;
+}
+
 /** Format of note records in a publication: 230 bytes with version byte 0x02. */
 export function isC7Record(record) {
   return record instanceof Uint8Array && record.length === C7_RECORD_BYTES && record[0] === 2;
+}
+
+/** What a compact row keeps of a 230-byte record: the view tag, the ephemeral
+ * key and the ciphertext of everything after the constant head of the note. */
+export function c7CompactRecord(record) {
+  if (!(record instanceof Uint8Array) || record.length !== C7_RECORD_BYTES) fail('record-length');
+  if (record[0] !== 2) fail('record-version');
+  return concat(record.subarray(1, 34), record.subarray(34 + NOTE_HEAD_BYTES, C7_RECORD_BYTES - 16));
 }

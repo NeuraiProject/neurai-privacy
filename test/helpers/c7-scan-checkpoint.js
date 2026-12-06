@@ -1,3 +1,4 @@
+/* Test helper: the scan cache of neurai-privacy 0.4.x, which the reference scanner (c7-reference-scan.js) uses. */
 /* Disposable encrypted scan progress. This is separate from the reservation
  * journal: deleting it never releases notes or authorizations. Only validated
  * public transactions are stored; balances and Merkle paths are reconstructed.
