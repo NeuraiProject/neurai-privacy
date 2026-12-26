@@ -129,7 +129,9 @@ protocol into promises:
 - It forwards an `rpc` request only for `getblockchaininfo`, `getblockhash`,
   `getblockcount`, `getbestblockhash`, `getblock`, `getrawtransaction`,
   `gettxout`, `getspentinfo`, `getprivacypoolupdates`, `getprivacypoolchunks`
-  and `getprivacypoolchunk`. Any other method gets an error reply.
+  and `getprivacypoolchunk`. Any other method gets an error reply. Neurai 0.9.0
+  Positronic nodes do not have the last three (see
+  [chain scanning](chain-scanning.md#node-requirements)).
 - It answers `journal-read` and `journal-write` with `store.read` and
   `store.compareAndSwap`, after bounding the key and the value size (8,001,000
   characters). It answers `journal-remove` with `store.remove` for the pages

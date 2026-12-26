@@ -12,6 +12,17 @@ only receives read-only calls until the application publishes a transaction.
 > keys come from a public setup and nothing has been independently audited.
 > Do not use them for funds of value.
 
+## 0.5.1: Neurai 0.9.0 Positronic nodes
+
+- Neurai 0.9.0 Positronic removes `getprivacypoolinfo`,
+  `getprivacypoolupdates`, `getprivacypoolchunks` and `getprivacypoolchunk`.
+  With the default strategy the scanner already follows the pool through
+  `getspentinfo` on those nodes: the result is the same with several calls per
+  pool operation, and the node needs `-spentindex` and `-txindex`.
+- The optional peer `@neuraiproject/neurai-rpc` accepts `^0.11.0` and
+  `^0.12.0`. With 0.5.0, npm refuses to install them together (`ERESOLVE`).
+- The code does not change.
+
 ## 0.5.0: the pool state kept by parts
 
 A wallet now reads the history of the pool once, keeps its public state in
@@ -391,7 +402,8 @@ The application provides these parts:
 - **A node with indexes.** The scanner reads the pool history with
   `getprivacypoolchunks`, `getprivacypoolchunk` and `getprivacypoolupdates`
   and falls back to `getspentinfo`; all need `-spentindex` and `-txindex`,
-  and the chunks and rows `-privacypoolindex` for the pool. Without a spent
+  and the chunks and rows `-privacypoolindex` for the pool. Neurai 0.9.0
+  Positronic nodes do not have the first three. Without a spent
   index it replays blocks. The sealed chunks of the history can also be
   served as static files (`chunkBaseUrl`).
 - **A store that keeps the pool state.** The store given to `C7WorkerClient`
@@ -447,7 +459,8 @@ Use a service that advertises `getblock`, `getbestblockhash`, `getspentinfo`,
 `getprivacypoolupdates`, `getprivacypoolchunks` and `getprivacypoolchunk`,
 which let the scanner read the pool history in a few calls instead of
 several calls per pool operation (see
-[chain scanning](docs/chain-scanning.md)). The adapter refuses unavailable
+[chain scanning](docs/chain-scanning.md)). Neurai 0.9.0 Positronic nodes do
+not have these last three methods. The adapter refuses unavailable
 and node-wallet methods locally and preserves native null/script/witness
 responses. It never uses `address.get_state` as an alternative RPC schema.
 The pool still checks the pinned instance and the node's portable

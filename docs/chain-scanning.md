@@ -46,6 +46,12 @@ each confirmed transition is consistent with the pinned contract.
 without `-privacypoolindex` makes every new wallet read the whole history as
 rows or transactions.
 
+Neurai 0.9.0 Positronic nodes do not have `getprivacypoolinfo`,
+`getprivacypoolupdates`, `getprivacypoolchunks` or `getprivacypoolchunk`. On
+them `auto` uses `spent-index`, or `blocks` without `-spentindex`, and a forced
+`pool-chunks`, `pool-rows` or `pool-history` scan fails with the code given
+below.
+
 Methods used: `getblockchaininfo`, `getblockhash`, `getblockcount`,
 `getblock`, `getrawtransaction`, `gettxout`, `getspentinfo`,
 `getprivacypoolupdates`, `getprivacypoolchunks` and `getprivacypoolchunk`. A
