@@ -1,0 +1,1 @@
+export const wasmDigest = '28c63705687f582f5a46469ba192353c4548a7c3a8ef2b47b29bedb65e524f91'

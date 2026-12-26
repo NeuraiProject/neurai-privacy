@@ -1,18 +1,57 @@
-/* Worker entry: import it only inside a dedicated Web Worker that holds the private data. */
-export { startC7PoolWorker } from './c7-worker.js';
-export { describeReceiving } from './c7-wallet.js';
-export { loadVerifiedArtifact, MAX_ARTIFACT_BYTES } from './artifacts.js';
-export { createC7JoinWallet } from './c7-join.js';
-export { createC7OperationWallet } from './c7-operations.js';
-export { scanC7Pool, c7PoolChunkFiles, MAX_C7_POOL_CHUNK_BYTES } from './c7-scan.js';
-export { readC7Packet, buildC7Transaction } from './c7-transaction.js';
-export { C7PoolState, C7MemoryStore } from './c7-pool-state.js';
-export { createC7ViewTagPool, serveC7ViewTags } from './c7-view-tags.js';
-export { c7ViewTagMatches } from './c7.js';
-
-// Deprecated names, kept for one release: they are the same functions as their C7 names.
-export { startC7PoolWorker as startC6PoolWorker } from './c7-worker.js';
-export { createC7JoinWallet as createC6JoinWallet } from './c7-join.js';
-export { createC7OperationWallet as createC6OperationWallet } from './c7-operations.js';
-export { scanC7Pool as scanC6Pool } from './c7-scan.js';
-export { readC7Packet as readC6Packet, buildC7Transaction as buildC6Transaction } from './c7-transaction.js';
+// Use in a dedicated module worker. The caller owns its lifecycle and RPC
+// endpoint. Only public block/transaction queries leave this worker.
+import { createLocalWallet } from './wallet.js'
+let wallet
+const pending = new Map()
+let seq = 0
+function rpc(method, params) {
+  return new Promise((resolve, reject) => {
+    const request = ++seq
+    pending.set(request, { resolve, reject })
+    self.postMessage({ request, method, params })
+  })
+}
+const operations = new Set([
+  'address',
+  'balance',
+  'transactions',
+  'prepareDeposit',
+  'send',
+  'withdraw',
+  'paymentProof',
+  'verifyPayment',
+  'exportViewKey',
+  'exportAuditKey',
+  'close',
+])
+let queue = Promise.resolve()
+self.onmessage = ({ data }) => {
+  if (data.request !== undefined) {
+    const p = pending.get(data.request)
+    if (!p) return
+    pending.delete(data.request)
+    if (data.error) p.reject(new Error('Chain query failed'))
+    else p.resolve(data.result)
+    return
+  }
+  const { id, method, args = [] } = data
+  queue = queue.then(async () => {
+    try {
+      let result
+      if (method === 'open') {
+        wallet?.close()
+        try {
+          wallet = await createLocalWallet(args[0])
+        } finally {
+          args[0].seed.fill(0)
+        }
+      } else if (method === 'sync') result = await wallet.sync(rpc)
+      else if (operations.has(method)) result = wallet[method](...args)
+      else throw new Error('Unknown wallet operation')
+      self.postMessage({ id, result })
+      if (method === 'close') self.close()
+    } catch {
+      self.postMessage({ id, error: 'Seldon worker operation failed' })
+    }
+  })
+}

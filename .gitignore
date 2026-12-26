@@ -11,5 +11,5 @@ password.test
 password-bob.test
 secrets.json.enc
 flow-journal.json
-*.zkey
 *.wasm
+!dist/seldon.wasm
