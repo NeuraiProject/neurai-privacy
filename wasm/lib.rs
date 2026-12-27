@@ -32,6 +32,34 @@ mod owner_scale {
 }
 mod wallet {
     include!("ipa/native/wallet.rs");
+
+    impl Session {
+        // With no actions, decode_page only checks the tree and advances the cursor.
+        pub fn empty_range(
+            &mut self,
+            start: u32,
+            end: u32,
+            parent: Id,
+            last: Id,
+            tree: &Tree,
+        ) -> Option<()> {
+            if self.sealed
+                || self.tip == EMPTY
+                || self.tip != parent
+                || last == EMPTY
+                || last == parent
+                || self.height.checked_add(1)? != start
+                || end < start
+                || end > i32::MAX as u32
+                || &self.tree != tree
+            {
+                return None;
+            }
+            self.tip = last;
+            self.height = end;
+            Some(())
+        }
+    }
 }
 mod disclosure {
     include!("native/disclosure.rs");
@@ -174,6 +202,26 @@ fn dispatch(op: u32, index: u32, mut input: &[u8]) -> Option<Zeroizing<Vec<u8>>>
                 w.block(input)?;
                 vec![]
             }
+            16 => {
+                let start = u32::from_le_bytes(take(&mut input)?);
+                let parent = take(&mut input)?;
+                let last = take(&mut input)?;
+                if !input.is_empty() {
+                    return None;
+                }
+                w.session
+                    .empty_range(start, index, parent, last, &w.state.tree)?;
+                // Empty blocks still age spend anchors. After WINDOW identical
+                // roots every further empty transition leaves this state unchanged.
+                for _ in 0..((index - start + 1) as usize).min(state::WINDOW) {
+                    if !PROFILE.apply(&mut w.state, &[]) {
+                        return None;
+                    }
+                }
+                vec![]
+            }
+            // Compare the independently replayed commitment and spend counts.
+            17 if input.is_empty() => w.state.checkpoint()[4..20].to_vec(),
             5 => {
                 w.session.finish(input.try_into().ok()?, index)?;
                 vec![]
@@ -215,7 +263,7 @@ pub fn run(op: u32, index: u32, len: usize) -> i32 {
                 return output.len() as i32;
             }
         }
-        if matches!(op, 3..=5) {
+        if matches!(op, 3..=5 | 16 | 17) {
             LOCAL.with_borrow_mut(|w| *w = None)
         }
         -1

@@ -1,6 +1,6 @@
 {
   "name": "@neuraiproject/neurai-privacy",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Seldon v1 wallet, private payments and account reviews for Neurai test networks",
   "license": "MIT",
   "repository": {

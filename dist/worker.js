@@ -1326,7 +1326,7 @@ async function nodeState(rpc2, genesis) {
 }
 
 // src/wasm-digest.js
-var wasmDigest = "28c63705687f582f5a46469ba192353c4548a7c3a8ef2b47b29bedb65e524f91";
+var wasmDigest = "1268a2d0633456a08b1800fb442db20e1f6682b17eb004cbe1e77fd7dade84ab";
 
 // src/wallet.js
 var empty = new Uint8Array(), marker = ascii("SLD1"), version = 826559571, rowLengths = [0, 3598, 5230, 2761, 6419, 5262], word = (b) => new DataView(b.buffer, b.byteOffset, b.byteLength).getBigUint64(0, !0);
@@ -1469,9 +1469,23 @@ async function createLocalWallet({
     let missing = new Set(spends);
     busy = !0, tip = null, records.clear();
     try {
+      let advance2 = function(end, last) {
+        if (end < next) {
+          check(end === next - 1 && last === parent, "Seldon page does not connect");
+          return;
+        }
+        call(16, end, join(le(next), hash(parent), hash(last))), parent = last, next = end + 1;
+      }, counts2 = function(state) {
+        let totals = call(17);
+        check(
+          word(totals) === BigInt(uint(state.leaves, 2 ** 32)) && word(totals.subarray(8)) === BigInt(uint(state.spent, 2 ** 32)),
+          "Incomplete Seldon history"
+        );
+      };
+      var advance = advance2, counts = counts2;
       let { activation, pool } = await nodeState(rpc2, genesis);
       check(
-        activation.activation_height === activationHeight && activation.active_for_next_block && uint(pool.height) >= activationHeight - 1,
+        activation.activation_height === activationHeight && activation.active_for_next_block && uint(pool.height, 2147483647) >= activationHeight - 1,
         "Wrong activation height or tip"
       );
       let parent = await rpc2("getblockhash", [activationHeight - 1]), init = join(scope, secret, hash(parent));
@@ -1480,18 +1494,43 @@ async function createLocalWallet({
       } finally {
         init.fill(0);
       }
-      for (let h = activationHeight; h <= pool.height; h++) {
-        let id = await rpc2("getblockhash", [h]), block = await rpc2("getblock", [id, 2]);
-        check(
-          block.height === h && block.hash === id && block.previousblockhash === parent,
-          "Chain changed during scan"
-        );
+      let next = activationHeight;
+      async function apply(block, compact) {
+        let { height: h, hash: id } = block;
+        check(h === next && block.previousblockhash === parent, "Chain changed during scan");
         let frame = [le(h), hash(parent), hash(id)];
         for (let tx of block.tx) {
           let a = await action(tx.hex, tx.txid, rpc2);
-          a && (missing.delete(tx.txid), frame.push(a.frame), [2, 4, 5].includes(a.body[0]) && records.set(tx.txid, { height: h, blockhash: id, body: a.body }));
+          check(!compact || a, "Unexpected transaction in Seldon page"), a && (missing.delete(tx.txid), frame.push(a.frame), [2, 4, 5].includes(a.body[0]) && records.set(tx.txid, { height: h, blockhash: id, body: a.body }));
         }
-        call(4, 0, join(...frame)), parent = id;
+        call(4, 0, join(...frame)), parent = id, next++;
+      }
+      if (pool.leaves === 0 && pool.spent === 0)
+        advance2(pool.height, pool.blockhash);
+      else if (pool.updates_max_blocks !== void 0) {
+        let size = Math.min(4096, uint(pool.updates_max_blocks));
+        for (check(size > 0, "Invalid Seldon range limit"); next <= pool.height; ) {
+          let end = Math.min(next + size - 1, pool.height), page = await rpc2("getseldonupdates", [next, end]);
+          check(
+            page?.format === "seldon-updates-v1" && page.genesis === genesis && page.profile === PROFILE && page.activation_height === activationHeight && page.startheight === next && page.previousblockhash === parent && uint(page.endheight, end) >= next && Array.isArray(page.blocks) && page.blocks.length <= page.endheight - next + 1,
+            "Invalid Seldon page or branch"
+          );
+          for (let block of page.blocks)
+            check(
+              uint(block.height, page.endheight) >= next && Array.isArray(block.tx) && block.tx.length > 0 && block.tx.length <= 256,
+              "Invalid Seldon block order or action count"
+            ), advance2(block.height - 1, block.previousblockhash), await apply(block, !0);
+          advance2(page.endheight, page.blockhash), counts2(page);
+        }
+        counts2(pool);
+      } else {
+        let successor;
+        for (; next <= pool.height; ) {
+          let id = successor ?? await rpc2("getblockhash", [next]);
+          hash(id);
+          let block = await rpc2("getblock", [id, 2]);
+          check(block.hash === id, "Chain changed during scan"), await apply(block, !1), successor = block.nextblockhash;
+        }
       }
       return check(
         parent === pool.blockhash && await rpc2("getbestblockhash", []) === parent,

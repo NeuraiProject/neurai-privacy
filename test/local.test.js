@@ -127,6 +127,74 @@ test('local proofs, independent receipt checks and a rollback', { timeout: 18000
   assert.throws(() => wallet.paymentProof(id, 1))
   assert.equal(wallet.balance(0).confirmed, '90000000')
   assert.equal(wallet.transactions().length, 3)
+  // Identical public actions separated by a long inactive span and a page
+  // boundary. A short page must be resumed at its actual end, not the limit.
+  const ranges = []
+  const sparse = async (m, args) => {
+    if (m === 'getseldonstate')
+      return {
+        ...(await rpc(m, args)),
+        height: 150000,
+        blockhash: blockHash(150000),
+        leaves: 3,
+        spent: 1,
+        updates_max_blocks: 4096,
+      }
+    if (m === 'getbestblockhash') return blockHash(150000)
+    if (m === 'getseldonupdates') {
+      const [start, requested] = args
+      const end = start === 10 ? 23 : requested
+      ranges.push([start, end])
+      const blocks = []
+      for (const [i, height] of [23, 5340].entries()) {
+        if (height >= start && height <= end)
+          blocks.push({
+            height,
+            hash: blockHash(height),
+            previousblockhash: blockHash(height - 1),
+            tx: [chain[i]],
+          })
+      }
+      return {
+        format: 'seldon-updates-v1',
+        genesis: TESTNET,
+        profile: PROFILE,
+        activation_height: 10,
+        startheight: start,
+        endheight: end,
+        previousblockhash: blockHash(start - 1),
+        blockhash: blockHash(end),
+        leaves: end < 5340 ? 1 : 3,
+        spent: end < 5340 ? 0 : 1,
+        blocks,
+      }
+    }
+    assert.notEqual(m, 'getblock')
+    return rpc(m, args)
+  }
+  await wallet.sync(sparse)
+  assert.equal(wallet.balance().confirmed, '90000000')
+  assert.equal(wallet.transactions().length, 3)
+  assert.equal(wallet.paymentProof(id).height, 5340)
+  assert.equal(ranges.length, 38)
+  assert.equal(ranges[1][0], 24)
+  for (const bad of [
+    { blocks: [] },
+    { previousblockhash: blockHash(6) },
+    { endheight: 9 },
+    { profile: 'aa'.repeat(32) },
+    { genesis: blockHash(0) },
+    { spent: 1 },
+  ]) {
+    await assert.rejects(
+      wallet.sync(async (m, a) => {
+        const page = await sparse(m, a)
+        return m === 'getseldonupdates' ? { ...page, ...bad } : page
+      }),
+    )
+    assert.throws(() => wallet.balance())
+  }
+  await wallet.sync(rpc)
   add(wallet.send(80000000, fee, address))
   await wallet.sync(rpc)
   add(wallet.send(70000000, fee, other))
@@ -172,4 +240,53 @@ test('local proofs, independent receipt checks and a rollback', { timeout: 18000
   wallet.close()
   assert.throws(() => wallet.address())
   await assert.rejects(wallet.sync(rpc), /Closed/)
+})
+
+test('empty history is constant time and old nodes can follow nextblockhash', async () => {
+  const wallet = await createLocalWallet({ seed, wasm })
+  const hash = (n) => n.toString(16).padStart(64, '0')
+  const calls = []
+  let empty = true
+  const rpc = async (method, args) => {
+    const height = empty ? 150000 : 12
+    calls.push([method, args])
+    if (method === 'getblockchaininfo')
+      return {
+        chain: 'test',
+        seldon: { activation_height: 10, active_for_next_block: true, active_at_tip: true },
+      }
+    if (method === 'getblockhash') return args[0] === 0 ? TESTNET : hash(args[0])
+    if (method === 'getseldonstate')
+      return {
+        protocol: 'Seldon',
+        profile: PROFILE,
+        active: true,
+        version: 1,
+        height,
+        blockhash: hash(height),
+        ...(empty ? { leaves: 0, spent: 0 } : {}),
+      }
+    if (method === 'getbestblockhash') return hash(height)
+    if (method === 'getblock') {
+      const h = parseInt(args[0], 16)
+      return {
+        height: h,
+        hash: hash(h),
+        previousblockhash: hash(h - 1),
+        nextblockhash: hash(h + 1),
+        tx: [],
+      }
+    }
+    throw Error('unexpected RPC ' + method)
+  }
+  assert.equal((await wallet.sync(rpc)).height, 150000)
+  assert.equal(calls.length, 5)
+  empty = false
+  calls.length = 0
+  assert.equal((await wallet.sync(rpc)).height, 12)
+  assert.deepEqual(
+    calls.filter(([m]) => m === 'getblockhash').map(([, a]) => a[0]),
+    [0, 9, 10],
+  )
+  wallet.close()
 })

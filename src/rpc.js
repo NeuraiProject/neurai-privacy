@@ -64,6 +64,12 @@ export function createSeldonClient(rpc, { genesis = TESTNET } = {}) {
   }
   return Object.freeze({
     status,
+    async updates(start, end) {
+      check(uint(start) <= uint(end) && end - start < 4096, 'Invalid Seldon update range')
+      const { activation, pool } = await status()
+      check(start >= activation.activation_height && end <= pool.height, 'Outside Seldon history')
+      return rpc('getseldonupdates', [start, end])
+    },
     newAddress: async () => addr(await call('getnewprivateaddress', [])),
     balance: (n, minconf = 1) =>
       call('getprivatebalance', n === undefined ? [uint(minconf)] : [uint(minconf), account(n)]),

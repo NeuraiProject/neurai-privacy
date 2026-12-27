@@ -18,7 +18,13 @@ function transport(options = {}) {
       }
     if (method === 'getblockhash') return options.genesis || TESTNET
     if (method === 'getseldonstate')
-      return { protocol: 'Seldon', version: 1, active: 0, profile: options.profile || PROFILE }
+      return {
+        protocol: 'Seldon',
+        version: 1,
+        height: 9000,
+        active: 0,
+        profile: options.profile || PROFILE,
+      }
     calls.push([method, args])
     return id
   }
@@ -74,4 +80,13 @@ test('both account key types, audit queries and wallet history use distinct meth
     ['listprivatetransactions', [100, 5]],
     ['forgetprivateviewkey', [id]],
   ])
+})
+
+test('updates only request a bounded public height interval', async () => {
+  const { client, calls } = transport()
+  await client.updates(10, 4105)
+  await assert.rejects(client.updates(10, 4106))
+  await assert.rejects(client.updates(9, 10))
+  await assert.rejects(client.updates(10, 9))
+  assert.deepEqual(calls, [['getseldonupdates', [10, 4105]]])
 })

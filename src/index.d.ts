@@ -7,7 +7,26 @@ export interface Tip {
   height: number
   blockhash: string
 }
+export interface SeldonUpdates {
+  format: 'seldon-updates-v1'
+  genesis: string
+  profile: string
+  activation_height: number
+  startheight: number
+  endheight: number
+  previousblockhash: string
+  blockhash: string
+  leaves: number
+  spent: number
+  blocks: Array<{
+    height: number
+    hash: string
+    previousblockhash: string
+    tx: Array<{ txid: string; hex: string }>
+  }>
+}
 export interface State extends Tip {
+  updates_max_blocks?: number
   protocol: 'Seldon'
   version: 1
   profile: string
@@ -92,6 +111,7 @@ export interface AuditReport extends Required<Scan> {
 }
 export interface SeldonClient {
   status(): Promise<{ activation: Activation; pool: State }>
+  updates(start: number, end: number): Promise<SeldonUpdates>
   newAddress(): Promise<string>
   balance(account?: number, minconf?: number): Promise<Balance>
   transactions(count?: number, skip?: number): Promise<Receipt[]>

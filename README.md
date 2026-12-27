@@ -71,7 +71,19 @@ sync. It checks continuity, funding and payout data, proofs and the final tip.
 It relies on the node for the active chain and complete block contents. A
 failed scan invalidates the displayed balance. Retry after the chain settles.
 Only confirmed transactions are included. `transactions(skip)` returns up to
-100 receipts. Scan time and memory use grow with chain history.
+100 receipts.
+
+When both cumulative counts are zero, the wallet can advance directly to
+the tip. A zero balance alone is insufficient. Nodes advertising
+`updates_max_blocks` serve `getseldonupdates(startheight, endheight)` in
+inclusive pages of up to 4096 heights. The public page includes the parent
+and end hashes, cumulative counts and only blocks carrying Seldon actions.
+Resume at the returned `endheight + 1` because busy pages can end early.
+The worker checks page boundaries, replays all actions, advances the anchor
+window through inactive heights and compares local counts with each page
+and the final pool state. These checks rely on a trusted node for the active
+chain. Older nodes use full blocks and follow `nextblockhash` when available.
+The public transport never needs a seed, address, view key or audit key.
 
 Amounts and fees are integers in base units. One XNA equals 100,000,000
 base units. Pass a bigint, a decimal integer string or a safe integer.
@@ -113,7 +125,7 @@ Wait for `{ id, result }` or `{ id, error }`. Methods use the same arguments
 as the local wallet except `sync`, which takes no arguments in the worker.
 During sync, handle `{ request, method, params }` messages and reply with
 `{ request, result }` or `{ request, error: true }`. Allow only
-`getblockchaininfo`, `getseldonstate`, `getblockhash`, `getblock`,
+`getblockchaininfo`, `getseldonstate`, `getseldonupdates`, `getblockhash`, `getblock`,
 `getrawtransaction` and `getbestblockhash`. Send `close` to clear the
 session and stop the worker. Protect the worker port from untrusted scripts.
 

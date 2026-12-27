@@ -234,7 +234,7 @@ export async function createLocalWallet({
       check(
         activation.activation_height === activationHeight &&
           activation.active_for_next_block &&
-          uint(pool.height) >= activationHeight - 1,
+          uint(pool.height, 0x7fffffff) >= activationHeight - 1,
         'Wrong activation height or tip',
       )
       let parent = await rpc('getblockhash', [activationHeight - 1])
@@ -244,16 +244,33 @@ export async function createLocalWallet({
       } finally {
         init.fill(0)
       }
-      for (let h = activationHeight; h <= pool.height; h++) {
-        const id = await rpc('getblockhash', [h])
-        const block = await rpc('getblock', [id, 2])
+      let next = activationHeight
+      // Only a trusted node's cumulative public counters can establish an empty
+      // range. Balances alone cannot distinguish an empty pool from a spent one.
+      function advance(end, last) {
+        if (end < next) {
+          check(end === next - 1 && last === parent, 'Seldon page does not connect')
+          return
+        }
+        call(16, end, join(le(next), hash(parent), hash(last)))
+        parent = last
+        next = end + 1
+      }
+      function counts(state) {
+        const totals = call(17)
         check(
-          block.height === h && block.hash === id && block.previousblockhash === parent,
-          'Chain changed during scan',
+          word(totals) === BigInt(uint(state.leaves, 2 ** 32)) &&
+            word(totals.subarray(8)) === BigInt(uint(state.spent, 2 ** 32)),
+          'Incomplete Seldon history',
         )
+      }
+      async function apply(block, compact) {
+        const { height: h, hash: id } = block
+        check(h === next && block.previousblockhash === parent, 'Chain changed during scan')
         const frame = [le(h), hash(parent), hash(id)]
         for (const tx of block.tx) {
           const a = await action(tx.hex, tx.txid, rpc)
+          check(!compact || a, 'Unexpected transaction in Seldon page')
           if (!a) continue
           missing.delete(tx.txid)
           frame.push(a.frame)
@@ -262,6 +279,55 @@ export async function createLocalWallet({
         }
         call(4, 0, join(...frame))
         parent = id
+        next++
+      }
+      if (pool.leaves === 0 && pool.spent === 0) {
+        advance(pool.height, pool.blockhash)
+      } else if (pool.updates_max_blocks !== undefined) {
+        const size = Math.min(4096, uint(pool.updates_max_blocks))
+        check(size > 0, 'Invalid Seldon range limit')
+        while (next <= pool.height) {
+          const end = Math.min(next + size - 1, pool.height)
+          const page = await rpc('getseldonupdates', [next, end])
+          check(
+            page?.format === 'seldon-updates-v1' &&
+              page.genesis === genesis &&
+              page.profile === PROFILE &&
+              page.activation_height === activationHeight &&
+              page.startheight === next &&
+              page.previousblockhash === parent &&
+              uint(page.endheight, end) >= next &&
+              Array.isArray(page.blocks) &&
+              page.blocks.length <= page.endheight - next + 1,
+            'Invalid Seldon page or branch',
+          )
+          for (const block of page.blocks) {
+            check(
+              uint(block.height, page.endheight) >= next &&
+                Array.isArray(block.tx) &&
+                block.tx.length > 0 &&
+                block.tx.length <= 256,
+              'Invalid Seldon block order or action count',
+            )
+            advance(block.height - 1, block.previousblockhash)
+            await apply(block, true)
+          }
+          advance(page.endheight, page.blockhash)
+          counts(page)
+        }
+        counts(pool)
+      } else {
+        // Older nodes have no compact endpoint. Follow the active successor
+        // when available, retaining the parent and final tip checks.
+        let successor
+        while (next <= pool.height) {
+          const id = successor ?? (await rpc('getblockhash', [next]))
+          hash(id)
+          const block = await rpc('getblock', [id, 2])
+          check(block.hash === id, 'Chain changed during scan')
+          await apply(block, false)
+          successor = block.nextblockhash
+        }
       }
       check(
         parent === pool.blockhash && (await rpc('getbestblockhash', [])) === parent,
